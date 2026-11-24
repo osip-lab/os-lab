@@ -1433,15 +1433,16 @@ export function createCameraBox(device, container, sendCommand) {
       () => openMarkersDialog(), 'O');
     saveButton.disabled = openButton.disabled = markerFileBusy;
 
-    // exactly two markers shown: how far the later one sits from the earlier
+    // two or more markers shown: how far the last one sits from the one before it
     const shown = markers.filter((m) => m.visible);
     const diff = document.createElement('div');
     diff.className = 'cam-markers-diff';
-    if (shown.length === 2) {
-      const dx = shown[1].x - shown[0].x, dy = shown[1].y - shown[0].y;
+    if (shown.length >= 2) {
+      const a = shown[shown.length - 2], b = shown[shown.length - 1];
+      const dx = b.x - a.x, dy = b.y - a.y;
       diff.textContent = `diff = (${dx.toFixed(0)}, ${dy.toFixed(0)}) px`;
     }
-    diff.hidden = shown.length !== 2;
+    diff.hidden = shown.length < 2;
 
     markerPanel.append(list, diff, footer);
   }
