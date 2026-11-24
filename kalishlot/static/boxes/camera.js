@@ -669,16 +669,23 @@ export function createCameraBox(device, container, sendCommand) {
     const summary = [];
     const showFit = Boolean(fitParams && !fitReason);
     const showCom = Boolean(comResult && comResult.valid);
-    fitTable.hidden = !showFit && !showCom;
-    for (const cell of groupCells.fit) cell.hidden = !showFit;
-    for (const cell of groupCells.com) cell.hidden = !showCom;
+    // each group's cells stay for as long as its checkbox is on, a failed fit
+    // or a frame with no spot only blanking them to dashes: hiding them would
+    // collapse the table, and with it shift the image, at every blink of the mode
+    const fitCellsOn = fitCheck.checked || showFit;
+    const comCellsOn = comCheck.checked || showCom;
+    fitTable.hidden = !fitCellsOn && !comCellsOn;
+    for (const cell of groupCells.fit) cell.hidden = !fitCellsOn;
+    for (const cell of groupCells.com) cell.hidden = !comCellsOn;
     // the divider before the CoM cells only when there are fit cells before it
-    groupCells.com[0].classList.toggle('first', showFit);
-    if (showCom) {
-      fitCells.comX.textContent = fixed(comResult.sensor_x, 2);
-      fitCells.comY.textContent = fixed(comResult.sensor_y, 2);
-    }
-    if (showFit) {
+    groupCells.com[0].classList.toggle('first', fitCellsOn);
+    fitCells.comX.textContent = showCom ? fixed(comResult.sensor_x, 2) : '—';
+    fitCells.comY.textContent = showCom ? fixed(comResult.sensor_y, 2) : '—';
+    if (!showFit) {
+      for (const key of ['minor', 'major', 'ratio', 'x', 'y', 'angle', 'time']) {
+        fitCells[key].textContent = '—';
+      }
+    } else {
       const p = fitParams, w = fitAxes(p);
       const angle = `${fixed(p.major_axis_deg, 1, true)}°`;
       fitCells.minor.textContent = fixed(w.minor, 3);
@@ -1637,6 +1644,7 @@ export function createCameraBox(device, container, sendCommand) {
         fitCheck.checked = event.enabled;
         if (!event.enabled) clearFitDisplay();
         updateFitMarkerButton();
+        updateInfo();  // the fit cells come and go with the checkbox
       } else if (event.type === 'fit') {
         if (event.success) {
           fitParams = event.params;
@@ -1653,6 +1661,7 @@ export function createCameraBox(device, container, sendCommand) {
         updateInfo();
       } else if (event.type === 'com_status') {
         showComState(event.enabled, event.cut);
+        updateInfo();  // the CoM cells come and go with the checkbox
       } else if (event.type === 'com') {
         if (comCheck.checked) {
           comResult = event;

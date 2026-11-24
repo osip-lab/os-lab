@@ -439,6 +439,10 @@ select.clipped { border-color: var(--alert); color: var(--alert); }
   color: var(--text);
   opacity: 0.92;
 }
+/* the free text after the table (fit failure reason, ROI, guess): it wraps
+   in place beside the table rather than jumping onto a line of its own when
+   it grows, which would shift the image down at every failed fit */
+.cam-info-aux { flex: 1 1 0; min-width: 14em; }
 /* the fit as a small table, a label over each value; the beam radii and
    their ratio are meant to be read from across the room */
 .cam-fit-table {
