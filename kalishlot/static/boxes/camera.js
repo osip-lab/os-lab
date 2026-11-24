@@ -49,7 +49,7 @@ const COLOR_MARKER = 'rgba(0, 220, 220, 0.86)';
 // each new marker takes the first of these not already in use
 const MARKER_COLORS = ['#00dcdc', '#ffb347', '#d77ae6', '#8fd65a', '#ff7a7a',
                        '#6fa8ff', '#f0e05a', '#e6e6e6'];
-const MARKERS_W = 210;     // width of the marker list beside the image, px
+const MARKERS_W = 210;     // minimum width of the marker list beside the image, px
 const COLOR_GUESS = 'rgba(110, 255, 110, 0.86)';
 const COLOR_COM = 'rgba(255, 64, 170, 0.95)';    // centre of mass
 const COLOR_GRID = 'rgba(255, 255, 255, 0.28)';
@@ -413,8 +413,12 @@ export function createCameraBox(device, container, sendCommand) {
     markerPanel.hidden = !showMarkers;
     let x = w + GAP + STRIP + GAP;
     if (showMarkers) {
-      place(markerPanel, x, STRIP + GAP, MARKERS_W, h);
-      x += MARKERS_W + GAP;
+      // MARKERS_W is a minimum: with no chart beside it the list runs to the
+      // box's edge, so long labels are not clipped
+      const listWidth = showChart ? MARKERS_W
+        : Math.max(view.clientWidth - x, MARKERS_W);
+      place(markerPanel, x, STRIP + GAP, listWidth, h);
+      x += listWidth + GAP;
     }
     if (showChart) {
       const chartWidth = Math.max(view.clientWidth - x, LEVELS_MIN_W);
