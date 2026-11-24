@@ -41,6 +41,7 @@ from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+import crash_log
 from adapters.aligner import AlignerAdapter
 from adapters.basler import BaslerCameraAdapter
 from adapters.dummy_camera import DummyCameraAdapter
@@ -93,6 +94,7 @@ async def lifespan(app: FastAPI):
     # physically unplugged/replugged, even for other programs (e.g. pylon
     # Viewer). Closing here on a clean shutdown avoids that.
     close_all_devices()
+    crash_log.stop()
 
 
 app = FastAPI(title='OS Lab dashboard', lifespan=lifespan)
@@ -227,6 +229,20 @@ def record_settings_later(device_id, adapter):
     record_settings(device_id, adapter)
 
 
+def close_logged(device_id, adapter, why, swallow=False):
+    """adapter.close(), bracketed in the crash log: a blue screen between
+    'closing' and 'closed' points at that device's driver."""
+    crash_log.event(f'closing {device_id} ({why})')
+    try:
+        adapter.close()
+    except Exception as error:
+        crash_log.event(f'close of {device_id} failed: {error!r}')
+        if not swallow:
+            raise
+        return
+    crash_log.event(f'closed {device_id}')
+
+
 def device_or_404(device_id):
     with devices_lock:
         adapter = devices.get(device_id)
@@ -253,10 +269,7 @@ def close_all_devices():
         loans.clear()
     for device_id, adapter in open_devices:
         record_settings(device_id, adapter)
-        try:
-            adapter.close()
-        except Exception:
-            pass
+        close_logged(device_id, adapter, 'close all', swallow=True)
     return [device_id for device_id, _ in open_devices] + loaned
 
 
@@ -495,14 +508,18 @@ class OpenRequest(BaseModel):
 def open_adapter(type_name, address):
     """Connect a new adapter and restore its saved settings; the caller holds
     devices_lock and registers it. HTTP 409 when the hardware refuses."""
+    device_id = f'{type_name}:{address}'
+    crash_log.event(f'opening {device_id}')
     adapter = DEVICE_TYPES[type_name](address)
     try:
         adapter.open()
     except Exception as error:
+        crash_log.event(f'open of {device_id} failed: {error!r}')
         adapter.close()
         raise HTTPException(
             status_code=409, detail=f'could not connect to {address}: {error}')
-    snapshot = saved_settings.get((f'{type_name}:{address}',))
+    crash_log.event(f'opened {device_id}')
+    snapshot = saved_settings.get((device_id,))
     if snapshot is not None:
         try:
             adapter.restore_settings(snapshot)
@@ -552,7 +569,7 @@ def close_device(device_id: str):
             return {'ok': True}
         raise HTTPException(status_code=404, detail=f'no open device {device_id!r}')
     record_settings(device_id, adapter)
-    adapter.close()
+    close_logged(device_id, adapter, 'box closed')
     return {'ok': True}
 
 
@@ -610,7 +627,8 @@ def lend_device(device_id: str, request: LendRequest):
             'since': datetime.now().isoformat(timespec='seconds'),
             'describe': describe}
     record_settings(device_id, adapter)
-    adapter.close()  # returns once the hardware is released
+    # returns once the hardware is released
+    close_logged(device_id, adapter, f'lent to {loan["borrower"]}')
     return {'ok': True, 'device_id': device_id, 'borrower': loan['borrower']}
 
 
@@ -638,11 +656,13 @@ class CommandRequest(BaseModel):
 def device_command(device_id: str, request: CommandRequest):
     note_activity()
     adapter = device_or_404(device_id)
+    crash_log.event(f'command {device_id} {request.name} {str(request.args)[:200]}')
     try:
         result = adapter.command(request.name, request.args)
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error))
     except Exception as error:
+        crash_log.event(f'command {device_id} {request.name} failed: {error!r}')
         raise HTTPException(status_code=500, detail=str(error))
     # persist the settings this command may have changed; the delayed pass
     # catches values that devices apply asynchronously on their own thread
@@ -806,6 +826,13 @@ if __name__ == '__main__':
              f'0 disables it. Default: %(default)g')
     args = parser.parse_args()
     IDLE_TIMEOUT_S = args.timeout
+
+    # blue-screen forensics (crash_log.py): here, not at import, so the smoke
+    # test and scripts that import the app leave the logs alone
+    def _device_ids():
+        with devices_lock:
+            return list(devices), list(loans)
+    crash_log.start(_device_ids)
     print(f'idle watchdog: {IDLE_TIMEOUT_S:g} s' if IDLE_TIMEOUT_S > 0
           else 'idle watchdog: disabled')
 
