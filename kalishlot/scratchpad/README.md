@@ -35,7 +35,7 @@ kalishlot server (unchanged)  ── /ws/devices/<id> ──►  scratchpad/<scr
 from observe import Observer, CameraFits
 
 obs = Observer()                          # http://localhost:8090
-cam = obs.find('basler')                  # substring of device id or label
+cam = obs.find('near')                    # substring of id, label or box name
 fits = CameraFits(cam, keep=10)           # newest fits, converted to mm
 obs.subscribe(cam['device_id'], fits.on_event, types={'fit'})
 
@@ -45,6 +45,9 @@ fits.mean('w_x', max_age_s=3)  # (mean, std, n)
 
 - `Observer.devices()` — every open device's `describe()` plus `device_id`.
   `python observe.py` prints them, to find the names to match.
+- `Observer.find(match)` — the one device whose id, label or **box name**
+  (the free text typed next to the box title, e.g. "Near camera") contains
+  `match`. Box names make scripts read like the setup: `find('near')`.
 - `Observer.subscribe(device_id, on_event, types=None)` — calls
   `on_event(device_id, event)` from a background thread for each JSON event
   (the same events the box gets: `fit`, `setting_applied`, `scope_data`,

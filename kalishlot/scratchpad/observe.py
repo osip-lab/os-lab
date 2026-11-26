@@ -8,7 +8,7 @@ the browser boxes listen to (see README.md in this folder).
     from observe import Observer, CameraFits
 
     obs = Observer()
-    cam = obs.find('ximea')                  # substring of device id or label
+    cam = obs.find('near')                   # substring of id, label or box name
     fits = CameraFits(cam)                   # newest beam fits, in mm
     obs.subscribe(cam['device_id'], fits.on_event)
     ...                                      # read fits.latest() / fits.mean()
@@ -47,14 +47,15 @@ class Observer:
             return json.loads(r.read())
 
     def find(self, match):
-        """The one open device whose id or label contains `match`
-        (case-insensitive). Raises if none or several match."""
+        """The one open device whose id, label or box name (the free text
+        next to the box title) contains `match`, case-insensitive. Raises if
+        none or several match."""
         needle = match.lower()
         found = [d for d in self.devices()
-                 if needle in d['device_id'].lower()
-                 or needle in d.get('label', '').lower()]
+                 if any(needle in d.get(key, '').lower()
+                        for key in ('device_id', 'label', 'name'))]
         if len(found) != 1:
-            listing = '\n'.join(f"  {d['device_id']}   ({d.get('label', '')})"
+            listing = '\n'.join(f'  {describe_line(d)}'
                                 for d in self.devices()) or '  (none)'
             what = 'no device matches' if not found else 'several devices match'
             raise LookupError(f'{what} {match!r}; open devices:\n{listing}')
@@ -157,6 +158,11 @@ class CameraFits:
         return m, std, len(values)
 
 
+def describe_line(d):
+    name = f'   "{d["name"]}"' if d.get('name') else ''
+    return f"{d['device_id']:40s} {d.get('label', '')}{name}"
+
+
 if __name__ == '__main__':
     for d in Observer().devices():
-        print(f"{d['device_id']:40s} {d.get('label', '')}")
+        print(describe_line(d))

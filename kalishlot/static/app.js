@@ -45,6 +45,36 @@ document.getElementById('keys-help').onclick = toggleHelp;
 // brings the dashboard back as it was. Saved positions are fetched once before
 // the boxes are built, and every change of the grid is sent back, debounced.
 let savedBoxes = {};
+let boxNames = {};   // device_id -> the free-text name next to the box title
+
+// The editable name to the right of a box's title ("near camera"). Saved on
+// Enter / leaving the field; Esc restores the saved name.
+function nameField(deviceId) {
+  const input = document.createElement('input');
+  input.className = 'box-name';
+  input.type = 'text';
+  input.placeholder = 'name';
+  input.spellcheck = false;
+  input.title = 'a free-text name for this box';
+  input.value = boxNames[deviceId] ?? '';
+  input.onkeydown = (event) => {
+    if (event.key === 'Enter') input.blur();
+    if (event.key === 'Escape') input.value = boxNames[deviceId] ?? '';
+  };
+  input.onchange = async () => {
+    try {
+      const saved = await api('/api/layout/names', {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ device_id: deviceId, name: input.value }),
+      });
+      boxNames[deviceId] = saved.name;
+      input.value = saved.name;
+    } catch (error) {
+      console.warn('saving the box name failed:', error);
+    }
+  };
+  return input;
+}
 const SAVE_LAYOUT_MS = 400;
 let saveTimer = null;
 
@@ -259,6 +289,7 @@ function addBox(device) {
       <div class="box-body"></div>
     </div>`;
   element.querySelector('.box-title').textContent = device.label;
+  element.querySelector('.box-title').after(nameField(device.device_id));
   element.querySelector('.box-log').onclick = () => openLogger();
   element.querySelector('.box-window').onclick = () => openSatellite(device, element);
 
@@ -347,6 +378,8 @@ async function runSatellite(deviceId) {
       <div class="box-body"></div>
     </div>`;
   holder.querySelector('.box-title').textContent = device.label;
+  try { boxNames = (await api('/api/layout')).names ?? {}; } catch { boxNames = {}; }
+  holder.querySelector('.box-title').after(nameField(device.device_id));
   holder.querySelector('.box-log').onclick = () => openLogger();
   holder.querySelector('.box-close').onclick = () => window.close();
   const body = holder.querySelector('.box-body');
@@ -367,7 +400,11 @@ function removeBox(deviceId) {
 async function reattachOpenDevices() {
   const status = document.getElementById('server-status');
   try {
-    try { savedBoxes = (await api('/api/layout')).boxes ?? {}; } catch { savedBoxes = {}; }
+    try {
+      const saved = await api('/api/layout');
+      savedBoxes = saved.boxes ?? {};
+      boxNames = saved.names ?? {};
+    } catch { savedBoxes = {}; boxNames = {}; }
     const open = await api('/api/devices');
     for (const device of open) addBox(device);
     // devices lent to a script get their box too, built from the state they

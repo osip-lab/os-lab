@@ -300,6 +300,21 @@ input[type="checkbox"] { accent-color: var(--amber); width: 13px; height: 13px; 
   text-transform: uppercase;
   color: var(--muted);
 }
+/* free-text name next to the title; pushes the header buttons to the right */
+.box-header .box-name {
+  flex: 0 1 160px;
+  min-width: 40px;
+  margin-right: auto;
+  padding: 1px 6px;
+  font-size: 11px;
+  color: var(--text);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  cursor: text;
+}
+.box-header .box-name:hover { border-color: var(--line); }
+.box-header .box-name:focus { border-color: var(--line); background: rgba(255, 255, 255, 0.04); outline: none; }
 .box-header .box-close,
 .box-header .box-log {
   border-color: transparent;

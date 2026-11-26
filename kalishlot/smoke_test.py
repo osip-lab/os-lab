@@ -38,7 +38,7 @@ def start_server():
     # a private layout: the real one must neither be restored (it would open
     # the lab's cameras) nor overwritten by this run
     server.LAYOUT_PATH = Path(tempfile.mkdtemp()) / 'layout.json'
-    server.layout.update({'devices': [], 'boxes': {}})
+    server.layout.update({'devices': [], 'boxes': {}, 'names': {}})
     from server import app
     config = uvicorn.Config(app, host=HOST, port=PORT, log_level='warning')
     server = uvicorn.Server(config)
@@ -868,7 +868,7 @@ def check_layout():
     try:
         with tempfile.TemporaryDirectory() as tmp:
             server.LAYOUT_PATH = Path(tmp) / 'layout.json'
-            server.layout.update({'devices': [], 'boxes': {}})
+            server.layout.update({'devices': [], 'boxes': {}, 'names': {}})
             server.devices.clear()
 
             device = api('/api/devices', 'POST',
@@ -892,6 +892,16 @@ def check_layout():
                 assert error.code == 400
             else:
                 raise AssertionError('an incomplete box should be refused')
+
+            # box names: kept, trimmed, shown in /api/devices, empty removes
+            assert api('/api/layout/names', 'PUT', {
+                'device_id': device_id, 'name': '  Near camera '})['name'] == 'Near camera'
+            assert api('/api/layout')['names'] == {device_id: 'Near camera'}
+            listed = {d['device_id']: d['name'] for d in api('/api/devices')}
+            assert listed == {device_id: 'Near camera', 'dummy_camera:second': ''}, listed
+            api('/api/layout/names', 'PUT', {'device_id': 'dummy_camera:second', 'name': 'x'})
+            api('/api/layout/names', 'PUT', {'device_id': 'dummy_camera:second', 'name': ' '})
+            assert api('/api/layout')['names'] == {device_id: 'Near camera'}
 
             # the idle shutdown closes the devices but keeps the layout
             server.close_all_devices()

@@ -111,13 +111,18 @@ devices_lock = threading.Lock()
 # this exists for. Positions are kept per device and never dropped, so a box
 # closed and reopened later returns to where it was.
 LAYOUT_PATH = Path(__file__).parent / 'layout.json'
+MAX_BOX_NAME = 80
 layout_lock = threading.Lock()
-layout = {'devices': [], 'boxes': {}}
+layout = {'devices': [], 'boxes': {}, 'names': {}}
 try:
     _saved_layout = json.loads(LAYOUT_PATH.read_text())
     layout['devices'] = [d for d in _saved_layout.get('devices', [])
                          if isinstance(d, dict) and 'type' in d and 'address' in d]
     layout['boxes'] = _saved_layout.get('boxes', {})
+    # free-text names typed next to the box titles ("near camera"); kept per
+    # device like the positions, so a reopened box gets its name back
+    layout['names'] = {str(k): str(v) for k, v in
+                       _saved_layout.get('names', {}).items()}
 except Exception:
     pass
 
@@ -463,7 +468,8 @@ class BoxesRequest(BaseModel):
 @app.get('/api/layout')
 def get_layout():
     with layout_lock:
-        return {'devices': list(layout['devices']), 'boxes': dict(layout['boxes'])}
+        return {'devices': list(layout['devices']), 'boxes': dict(layout['boxes']),
+                'names': dict(layout['names'])}
 
 
 @app.put('/api/layout/boxes')
@@ -481,6 +487,24 @@ def put_layout_boxes(request: BoxesRequest):
         layout['boxes'].update(clean)
         _write_layout()
     return {'ok': True}
+
+
+class NameRequest(BaseModel):
+    device_id: str
+    name: str
+
+
+@app.put('/api/layout/names')
+def put_layout_name(request: NameRequest):
+    """Set the free-text name shown next to a box's title; empty removes it."""
+    name = request.name.strip()[:MAX_BOX_NAME]
+    with layout_lock:
+        if name:
+            layout['names'][request.device_id] = name
+        else:
+            layout['names'].pop(request.device_id, None)
+        _write_layout()
+    return {'ok': True, 'name': name}
 
 
 @app.get('/api/device-types')
@@ -551,8 +575,12 @@ def open_device(request: OpenRequest):
 
 @app.get('/api/devices')
 def list_open_devices():
+    with layout_lock:
+        names = dict(layout['names'])
+    # 'name' is the free-text box name, so scripts can find a device by it
     with devices_lock:
-        return [{'device_id': device_id, **adapter.describe()}
+        return [{'device_id': device_id, **adapter.describe(),
+                 'name': names.get(device_id, '')}
                 for device_id, adapter in devices.items()]
 
 
