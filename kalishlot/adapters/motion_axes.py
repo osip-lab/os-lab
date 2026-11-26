@@ -26,6 +26,9 @@ user (the aligner box) that moves the SafeAxis objects directly. While it is
 claimed, commands that move or change an axis from anyone else are refused;
 estop always goes through. describe() and every axis event carry 'owner'.
 
+Range: an absolute axis has its global [min, max]; a relative one (open-loop
+counter, e.g. a Picomotor) may move [min, max] from where it is at each move.
+
 Events: {'type': 'axis', 'state': SafeAxis.describe(), 'moving': bool, 'owner'}
         {'type': 'error', 'message': str}
 Opening reads positions and never moves; closing E-stops any running move
@@ -159,6 +162,9 @@ class MotionAxesAdapter(DeviceAdapter):
         with self._lock:
             if self._moving(name):
                 raise ValueError(f'{name} is already moving')
+            # a relative axis (open-loop counter) may travel its [min, max] per move
+            # from here: a person is choosing each move
+            axis.start_run(who)
             # refuse up front (HTTP 400) rather than failing quietly on the worker;
             # an unknown position is refused by check_target before the target matters
             target = value if absolute or not axis.position_known else axis.commanded + value

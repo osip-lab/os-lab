@@ -646,6 +646,9 @@ class AlignmentLoop:
 
     # ------------------------------------------------------------------ run
     def run(self):
+        for axis in self.axes.values():         # relative axes: travel limits count from here
+            if hasattr(axis, 'start_run'):
+                axis.start_run(self.who)
         start = self.positions()
         t0 = time.time()
         aborted = False
@@ -716,6 +719,8 @@ def scan_axis(axis, positions, measure, objective=None, repeats=1, return_to='be
     Also the lab's characterization tool: repeat a scan up and down to see the
     hysteresis, or with repeats > 1 at fixed points to see the repeatability."""
     objective = objective or Objective()
+    if hasattr(axis, 'start_run'):
+        axis.start_run(who)
     start = _pos(axis)
     rows = []
     for x in sorted(float(p) for p in positions):

@@ -25,9 +25,10 @@ What "position" means here. The 8742 has no limit switches, encoders or any
 feedback. TP? only counts the steps the controller has sent, from wherever
 the motor was at power-up. Forward and backward steps differ in size, so the
 count drifts from the true position. The axis therefore uses the step counter
-as its position (units 'steps') and SafeAxis's range is a travel window around
-the counter's zero, not a physical limit. After a controller power cycle the
-counter restarts at 0 wherever the motor is: the window moves with it.
+as its position (units 'steps') and the axis is not absolute (AxisInfo
+absolute=False): SafeAxis reads its [min, max] as travel from where the
+current run started, not as positions on the counter. Turning the knob by hand
+does not change the counter either.
 
 Safety in this layer (SafeAxis adds range, ramps, freeze, E-stop on top):
 - open() and close() never move. open() checks the identity and the motor
@@ -273,7 +274,8 @@ class Picomotor8742Axis(Axis):
         if motor_type is not None and str(motor_type).lower() not in TYPE_CODES:
             raise ValueError(f"8742 motor_type must be 'Standard' or 'Tiny', got {motor_type!r}")
         self.declared_type = None if motor_type is None else TYPE_CODES[str(motor_type).lower()]
-        self.info = AxisInfo(name, 'steps', 'steps', has_readback=False, closed_loop=False)
+        self.info = AxisInfo(name, 'steps', 'steps', has_readback=False, closed_loop=False,
+                             absolute=False)
         self.channel = channel
         self.velocity = velocity
         self.acceleration = acceleration

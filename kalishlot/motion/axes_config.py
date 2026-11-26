@@ -69,11 +69,13 @@ AXES = {
     },
     # Four Standard Picomotors on channels 1-4 of a New Focus 8742 (s/n 103147, firmware 3.04,
     # USB). Open loop: position = the controller's step counter, which restarts at 0 at power-up
-    # wherever the motor is, so the range is a travel window around that point, not a
-    # physical limit. Steps are < 30 nm (manual), backwards steps differ in size.
+    # wherever the motor is, and the knobs are also turned by hand. So the axes are relative
+    # (AxisInfo.absolute=False): min/max are the travel allowed per alignment run (or per jog-box
+    # move) from where it started, not positions. Steps are < 30 nm (manual), backwards steps
+    # differ in size.
     # motor_type: the controller's detection read 'none' on channels 2-4 although their
     # motors move (2026-11-23), so the type is declared and set on open (never moves).
-    # PLACEHOLDER limits (2026-11-23): +-10000 steps (~+-0.3 mm) until the elements they drive
+    # PLACEHOLDER travel (2026-11-23): +-10000 steps (~+-0.3 mm) per run until the elements they drive
     # and their travel are known; 200-step ramp pieces at the controller's 2000 steps/s.
     # Rename the axes once it is known what they move.
     'picomotor_ch1': {

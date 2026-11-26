@@ -153,9 +153,10 @@ def test_ramped_move_lands_on_target():
 
 
 def test_out_of_range_rejected():
-    fake = FakeController()
+    fake = FakeController()                     # counter at 100 on open
     p1 = opened(fake, lo=-500, hi=500)
-    for bad in (-501, 501, float('nan'), 1e9):
+    assert p1.relative and p1.range == (-400, 600)   # travel from the run start, not the counter
+    for bad in (-401, 601, float('nan'), 1e9):
         try:
             p1.move_to(bad, who='test')
         except SafetyError:

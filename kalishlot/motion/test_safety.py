@@ -162,6 +162,27 @@ def test_travel_budget():
     ax.move_to(15, who='t')                         # 3 + 2 = 5: allowed
 
 
+def test_relative_axis_travel_counts_from_the_run_start():
+    lim = AxisLimits(min=-100, max=100, max_step=50, max_slew=1000)
+    ax, raw, _ = make(limits=lim, start=5000, absolute=False)
+    assert ax.relative and ax.range == (4900, 5100)  # far outside [min, max] on the counter
+    ax.move_to(5100, who='t')
+    refused(ax.move_to, 5101, who='t')              # 101 from where it opened
+    ax.start_run('t')                               # e.g. the next alignment run
+    assert ax.range == (5000, 5200)
+    ax.move_to(5200, who='t')
+    ax.set_known_position(-1e6, who='t')            # any value; the run starts there
+    assert ax.range == (-1e6 - 100, -1e6 + 100)
+    refused(ax.move_to, 0, who='t')
+
+
+def test_absolute_axis_range_stays_global():
+    ax, raw, _ = make()
+    ax.start_run('t')
+    assert not ax.relative and ax.range == (LIM.min, LIM.max)
+    refused(ax.set_known_position, 80, who='t')
+
+
 def test_vibration_settle_before_measurement():
     ax, raw, clock = make()
     ax.move_to(11, who='t')

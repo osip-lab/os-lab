@@ -157,7 +157,10 @@ Safety by construction, as proposed. Specifics:
   as a peak-voltage limit `|offset| + amplitude/2` in the device layer.)
 - **Rules per axis**, from a versioned config file (Python, like `pico_scope/run_config.py`), not
   editable from the UI:
-  - absolute soft range: reject outside it;
+  - soft range: reject outside it. Absolute axes (sensor, limit switch, home, a voltage) have a
+    global range. Relative axes (an open-loop counter from an arbitrary zero, `AxisInfo.absolute =
+    False`) get `[min, max]` as travel from the run origin, reset at each alignment run, each jog-box
+    move and each declared position (2026-11-26);
   - max single step: larger legal moves are auto-ramped;
   - max slew rate (V/s, um/s, deg/s);
   - settle time after a move, before any measurement (see "Measure only between moves" below);
@@ -796,7 +799,8 @@ python alignment/visualize_alignment_sim.py  # GIF: loop aligning a cavity with 
   the USB device, and the driver then finds no controller.
   - Open loop, no limit switches, no feedback. Position = the controller's step counter (TP?), which
     restarts at 0 at power-up wherever the motor is. The soft range (+-10000 steps, placeholder) is
-    therefore a travel window around that point, not a physical limit.
+    therefore travel per run, not a position (relative axis, since 2026-11-26: before, an aligner run
+    stopped at counter 9990 although the knobs had been turned by hand in between).
   - Before every move it re-reads the counter and refuses if it changed since its last move (jogged from
     the Picomotor Application or the hand pad).
   - Moves are absolute (PA), wait for MD? with a timeout (abort with AB on timeout), then check TB? and

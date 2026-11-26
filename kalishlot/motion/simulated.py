@@ -36,8 +36,10 @@ class SimulatedAxis(Axis):
     def __init__(self, name, units='V', kind='voltage', start=0.0, has_readback=True,
                  closed_loop=False, backlash=0.0, repeatability_sigma=0.0,
                  drift_per_s=0.0, sensor_noise=0.0, can_home=False, seed=None,
-                 now=time.monotonic, known_on_open=True, backward_scale=1.0, step_jitter=0.0):
-        self.info = AxisInfo(name, units, kind, has_readback or closed_loop, closed_loop, can_home)
+                 now=time.monotonic, known_on_open=True, backward_scale=1.0, step_jitter=0.0,
+                 absolute=True):
+        self.info = AxisInfo(name, units, kind, has_readback or closed_loop, closed_loop, can_home,
+                             absolute)
         self.backlash = float(backlash)
         self.repeatability_sigma = float(repeatability_sigma)
         self.drift_per_s = float(drift_per_s)
