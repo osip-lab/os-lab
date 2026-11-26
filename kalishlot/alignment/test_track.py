@@ -33,13 +33,14 @@ TOL = (1.0, 1.0, 3.0, 3.0)
 NAMES = ('bx', 'by', 'xx', 'xy')
 
 
-def world(backward_scale=0.7, seed=0, step_jitter=0.3):
+def world(backward_scale=0.7, seed=0, step_jitter=0.3, stops=None, j=J):
     lim = AxisLimits(min=-10000, max=10000, max_step=200, max_slew=1e9, settle_s=0.0,
                      vibration_settle_s=0.0)
     cfg = {f'pico{c}': {'driver': 'simulated', 'address': f'sim:{c}',
                         'options': dict(units='steps', kind='steps', start=0.0, has_readback=False,
                                         backward_scale=backward_scale, step_jitter=step_jitter,
-                                        seed=seed * 10 + c), 'limits': lim}
+                                        seed=seed * 10 + c,
+                                        stops=(stops or {}).get(f'pico{c}')), 'limits': lim}
            for c in range(1, 5)}
     axes = {n: build_axis(n, cfg) for n in cfg}
     for a in axes.values():
@@ -48,7 +49,7 @@ def world(backward_scale=0.7, seed=0, step_jitter=0.3):
     start = GOAL + np.array([-17.0, 7.0, -8.4, 4.3])       # the run's starting miss
 
     def spots():
-        return start + J @ np.array([a._raw.true_position for a in axes.values()])
+        return start + j @ np.array([a._raw.true_position for a in axes.values()])
 
     def measure():
         q = spots() + rng.normal(0, 0.1, 4)
@@ -154,6 +155,72 @@ def test_stuck_ends_with_a_reason():
     s = AlignmentLoop(axes, measure, t, max_evaluations=200, print_fn=None).run()
     assert not s['target_reached'] and s['end_reason'].startswith('stuck'), s
     assert s['evaluations'] < 200, s
+
+
+# Reaching the goal takes pico1 ~ +190 steps; its knob ends at +80.
+EDGE = {'pico1': (-1e9, 80.0)}
+
+
+def asker(answer, on_ask=None):
+    asked = []
+
+    def ask(question):
+        asked.append(question)
+        if on_ask:
+            on_ask(question)
+        return answer
+    return ask, asked
+
+
+def test_end_of_travel_is_found_and_asked():
+    axes, measure, spots = world(stops=EDGE)
+    ask, asked = asker('stop')
+    s = AlignmentLoop(axes, measure, target(), max_evaluations=80, print_fn=None, ask=ask).run()
+    assert [(q['axis'], q['kind'], q['direction']) for q in asked] == [('pico1', 'edge', '+')], asked
+    assert not s['target_reached'] and 'pico1 at the end of its travel' in s['end_reason'], s
+    assert axes['pico1']._raw.true_position < 80, 'left driving into the stop'
+
+
+def test_continue_after_the_knob_is_turned_back():
+    axes, measure, spots = world(stops=EDGE)
+    ask, asked = asker('continue', lambda q: setattr(axes['pico1']._raw, 'stops', None))
+    s = AlignmentLoop(axes, measure, target(), max_evaluations=80, print_fn=None, ask=ask).run()
+    assert len(asked) == 1 and s['target_reached'], (asked, s)
+    assert within(spots), spots() - GOAL
+
+
+def test_continue_without_the_axis():
+    axes, measure, spots = world(stops=EDGE)
+    ask, asked = asker('without')
+    s = AlignmentLoop(axes, measure, target(), max_evaluations=80, print_fn=None, ask=ask).run()
+    assert len(asked) == 1 and s['without'] == ['pico1'], (asked, s)
+    assert not s['end_reason'].startswith('pico1'), s
+
+
+def test_scripts_without_ask_end_with_the_reason():
+    axes, measure, spots = world(stops=EDGE)
+    s = AlignmentLoop(axes, measure, target(), max_evaluations=80, print_fn=None).run()
+    assert 'pico1 at the end of its travel' in s['end_reason'], s
+
+
+def test_a_run_that_starts_at_the_edge():
+    axes, measure, spots = world(stops={'pico1': (-1e9, 0.0)})     # already against it
+    ask, asked = asker('stop')
+    s = AlignmentLoop(axes, measure, target(), max_evaluations=80, print_fn=None, ask=ask).run()
+    assert [(q['axis'], q['kind']) for q in asked] == [('pico1', 'edge')], asked
+    assert s['evaluations'] < 20, s
+
+
+def test_no_false_alarms():
+    """Healthy runs (jittery open-loop steps) and an axis that moves nothing never ask."""
+    j = J.copy()
+    j[:, 3] = 0.0                                   # pico4 moves none of these signals
+    for seed in range(8):
+        for jj in (J, j):
+            axes, measure, spots = world(seed=seed, j=jj)
+            ask, asked = asker('stop')
+            AlignmentLoop(axes, measure, target(), max_evaluations=80, print_fn=None, ask=ask).run()
+            assert not asked, (seed, asked)
 
 
 def main():

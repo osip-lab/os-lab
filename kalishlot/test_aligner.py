@@ -69,13 +69,14 @@ class FakeCamera:
 LOGS = Path(tempfile.mkdtemp(prefix='aligner-test-runs-'))   # never the lab's alignment/runs
 
 
-def make_world(slow_s=0.0, open_loop=False):
+def make_world(slow_s=0.0, open_loop=False, stops=None):
     """open_loop: Picomotor-like axes (no readback, backward steps 20% short, 10% jitter)."""
     lim = AxisLimits(min=-10000, max=10000, max_step=200, max_slew=1e9, settle_s=0.0,
                      vibration_settle_s=0.0)
     extra = dict(has_readback=False, backward_scale=0.8, step_jitter=0.1) if open_loop else {}
     cfg = {f'p{c}': {'driver': 'simulated', 'address': f'sim:{c}',
-                     'options': dict(units='steps', kind='position', start=0.0, seed=c, **extra),
+                     'options': dict(units='steps', kind='position', start=0.0, seed=c,
+                                     stops=(stops or {}).get(f'p{c}'), **extra),
                      'limits': lim}
            for c in range(1, 5)}
     motion = MotionAxesAdapter('simulated', config=cfg)
@@ -292,6 +293,67 @@ def test_previous_matrix_skips_the_probes():
     other = AlignerAdapter('main')                     # the matrix survives a restart
     other.restore_settings(aligner.settings_snapshot())
     assert other.jacobian == aligner.jacobian
+
+
+def wait_state(aligner, state, timeout=30):
+    deadline = time.time() + timeout
+    while aligner.state != state:
+        assert time.time() < deadline, f'never {state} (now {aligner.state})'
+        time.sleep(0.02)
+
+
+# reaching the markers takes p1 ~ +2700 steps; its knob ends at +1000
+STOPS = {'p1': (-1e9, 1000.0)}
+
+
+def test_stuck_axis_asks_and_continues_after_the_knob_is_turned():
+    aligner, motion, devices, events = make_world(open_loop=True, stops=STOPS)
+    aligner.command('set_setup', {'setup': setup_rows(tol=1.0)})
+    aligner.command('start', {})
+    wait_state(aligner, 'asking')
+    q = aligner.describe()['question']
+    assert q['axis'] == 'p1' and q['kind'] == 'edge', q
+    n = len(aligner.history)
+    time.sleep(0.3)
+    assert len(aligner.history) == n, 'the run went on while asking'
+    motion.axes['p1']._raw.stops = None            # a person turns the knob back
+    aligner.command('answer', {'choice': 'continue'})
+    wait_idle(aligner)
+    s = aligner.result['summary']
+    assert s['target_reached'] and aligner.question is None, aligner.result
+    seen = [e for e in (events.get_nowait() for _ in range(events.qsize())) if e.get("type") == "question"]
+    assert seen[0]['question']['axis'] == 'p1' and seen[-1]['question'] is None, seen
+
+
+def test_stuck_axis_answers_without_and_stop():
+    for choice in ('without', 'stop'):
+        aligner, motion, devices, events = make_world(open_loop=True, stops=STOPS)
+        aligner.command('set_setup', {'setup': setup_rows(tol=1.0)})
+        aligner.command('start', {})
+        wait_state(aligner, 'asking')
+        aligner.command('answer', {'choice': choice})
+        wait_idle(aligner)
+        s = aligner.result['summary']
+        if choice == 'without':
+            assert s['without'] == ['p1'], aligner.result
+        else:
+            assert 'p1 at the end of its travel' in s['end_reason'], aligner.result
+    try:
+        aligner.command('answer', {'choice': 'continue'})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('an answer with no question was accepted')
+
+
+def test_stop_button_while_asking():
+    aligner, motion, devices, events = make_world(open_loop=True, stops=STOPS)
+    aligner.command('set_setup', {'setup': setup_rows(tol=1.0)})
+    aligner.command('start', {})
+    wait_state(aligner, 'asking')
+    aligner.command('stop', {'on_abort': 'stay'})
+    wait_idle(aligner, timeout=10)
+    assert aligner.question is None and not aligner.result['summary']['target_reached']
 
 
 def test_settings_persist():

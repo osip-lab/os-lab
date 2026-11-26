@@ -64,6 +64,26 @@ Design (kalishlot/MECHANICAL_CONTROL.md, section 3):
   probes of the next run: it starts moving at the goal at once and keeps
   refining the matrix as before. A matrix that does not cover the run's axes
   and metrics is ignored (the run probes, and says so).
+- Stuck axes (tracking): a Picomotor at the end of its travel stalls while its
+  counter keeps counting, so the signal simply stops responding to it. Broyden
+  then shrinks that axis's column. When a column that clearly responded (when
+  probed, or at the last check) falls below stuck_fraction of that reference,
+  the axis is checked alone: a step forward (the way it was being pushed), then
+  one back, each of 4 probe sizes, a response counting above 2x the probe
+  threshold (about 6 sigma). A stop blocks one way only:
+      forward moves the signal        -> fine: the reference is refreshed
+      forward still, back moves it    -> 'edge' (end of travel)
+      neither                         -> 'silent' (motor, cable)
+  A probe that never clears the noise gets the same back step (a run that
+  starts at the edge); silent both ways there is just an axis that does not
+  move these signals, and is not asked about. Columns that never responded are
+  not watched, so a real zero column costs nothing; a 'silent' axis whose
+  response was never 3x the threshold (a lucky probe of such an axis) is set
+  aside without asking. For 'edge' and a clearly responsive 'silent' axis the
+  loop calls ask(question) and waits for 'continue' (the person checked or
+  re-centred it: its column is restored and the position re-measured),
+  'without' (carry on without that axis) or 'stop'. With no ask (scripts) the
+  run ends with the reason.
 """
 
 import json
@@ -175,7 +195,7 @@ class AlignmentLoop:
                  accept_sigmas=1.0, min_step_sigmas=3.0, noise_repeats=4,
                  remeasure_every=8, max_evaluations=150, on_abort='best', confirm_jump=10.0,
                  log_dir=None, who='alignment loop', print_fn=print, known_noise=None, stall_passes=2,
-                 track='auto', stall_moves=6, jacobian=None):
+                 track='auto', stall_moves=6, jacobian=None, ask=None, stuck_fraction=0.4):
         self.axes = dict(axes)
         self.measure_fn = measure
         self.objective = objective or Objective()
@@ -196,6 +216,9 @@ class AlignmentLoop:
         self.jacobian_in = jacobian           # a previous run's summary['jacobian'] (tracking)
         self.jacobian = None                  # the matrix this run ends with (tracking)
         self.jacobian_reused = False
+        self.ask = ask                        # question dict -> 'continue' | 'without' | 'stop'
+        self.stuck_fraction = stuck_fraction  # tracking: column shrink that triggers a stuck check
+        self.without = []                     # axes set aside after a stuck check
         self.on_abort = on_abort
         self.who = who
         self.print = print_fn or (lambda *a, **k: None)
@@ -526,61 +549,237 @@ class AlignmentLoop:
             return self._track_moves(axes, J, probes, c, goal, noise)
         J = np.zeros((goal.size, len(axes)))
         probes = {}
+        excluded = set()
         for i, n in enumerate(axes):             # probe: from where the previous one left off
-            axis = self.axes[n]
-            start_c, moved, sign, h = c.copy(), 0.0, +1, self.steps[n]
-            tries = 0
-            while tries <= probe_doublings + 1:
-                tries += 1
-                if not self._budget_left():
-                    self.end_reason = self.end_reason or 'budget'
+            while True:
+                res = self._probe_axis(n, c, threshold, probe_doublings)
+                if res is None:
                     return
-                target = _pos(axis) + sign * h
-                try:
-                    _check(axis, target)
-                except ValueError:
-                    if moved == 0 and sign > 0:
-                        sign = -1                # the range edge: probe the other way
-                        continue
+                col, size, c, verdict, sign = res
+                J[:, i] = col
+                if size is not None:
+                    probes[n] = size
+                if verdict != 'edge':
                     break
-                self._move_to({n: target})
-                moved += sign * h
-                ev = self.measure('probe')
+                answer = self._ask_stuck(n, 'edge', sign)
+                if answer == 'stop':
+                    return
+                if answer == 'without':
+                    excluded.add(i)
+                    break
+                ev = self.measure('after question')    # 'continue': it may have been turned by hand
                 q = position(ev)
                 if q is None:
-                    self.end_reason = f'signal lost while probing {n}: {ev.reason}'
+                    self.end_reason = f'signal lost: {ev.reason}'
                     return
-                self.best = ev                   # the latest measurement is the state
-                c = np.array(q, dtype=float)
-                J[:, i] = (c - start_c) / moved
-                probes[n] = abs(moved)
-                if np.linalg.norm(c - start_c) > threshold:
-                    break
-                h *= 2
+                self.best, c = ev, np.array(q, dtype=float)
         if not probes or np.linalg.norm(J) == 0:
             self.end_reason = 'the axes do not move the position measurably'
             self.print(f'  tracking: {self.end_reason}')
             return
         self.print('  tracking: probed ' + ' '.join(f'{n} ({h:.3g})' for n, h in probes.items()))
-        return self._track_moves(axes, J, probes, c, goal, noise)
+        return self._track_moves(axes, J, probes, c, goal, noise, excluded)
 
-    def _track_moves(self, axes, J, probes, c, goal, noise):
+    def _probe_axis(self, n, c, threshold, probe_doublings):
+        """Grow a step on axis n until its effect clears the threshold.
+        Returns (column, probe size or None, c, verdict, sign), verdict 'ok', 'silent'
+        or 'edge' (still going `sign`, moves the signal going back), or None when the
+        run ends (budget, signal lost)."""
+        import numpy as np
+        axis = self.axes[n]
+        start_c, moved, sign, h, last = c.copy(), 0.0, +1, self.steps[n], 0.0
+        col = np.zeros_like(c)
+        tries = 0
+        while tries <= probe_doublings + 1:
+            tries += 1
+            if not self._budget_left():
+                self.end_reason = self.end_reason or 'budget'
+                return None
+            target = _pos(axis) + sign * h
+            try:
+                _check(axis, target)
+            except ValueError:
+                if moved == 0 and sign > 0:
+                    sign = -1                    # the range edge: probe the other way
+                    continue
+                break
+            self._move_to({n: target})
+            moved += sign * h
+            last = sign * h
+            ev = self.measure('probe')
+            q = self.objective.position(ev)
+            if q is None:
+                self.end_reason = f'signal lost while probing {n}: {ev.reason}'
+                return None
+            self.best = ev                       # the latest measurement is the state
+            c = np.array(q, dtype=float)
+            col = (c - start_c) / moved
+            if np.linalg.norm(c - start_c) > threshold:
+                return col, abs(moved), c, 'ok', sign
+            h *= 2
+        if moved == 0:
+            return col, None, c, 'silent', sign
+        back = self._step_check(n, -last, c, 2 * threshold)   # a stop blocks one way only
+        if back is None:
+            return None
+        state, c, back_col = back
+        if state == 'moves':
+            return back_col, abs(last), c, 'edge', sign
+        return col, abs(moved), c, 'silent', sign
+
+    def _step_check(self, n, delta, c, threshold):
+        """Move axis n alone by delta and measure. Returns (state, c, column), state
+        'moves' | 'still' | 'refused' (out of range, nothing moved), or None when the
+        run ends."""
+        import numpy as np
+        axis = self.axes[n]
+        before = _pos(axis)
+        try:
+            _check(axis, before + delta)
+        except ValueError:
+            return 'refused', c, None
+        if not self._budget_left():
+            self.end_reason = self.end_reason or 'budget'
+            return None
+        self._move_to({n: before + delta})
+        ev = self.measure('stuck check')
+        q = self.objective.position(ev)
+        if q is None:
+            self.end_reason = f'signal lost while checking {n}: {ev.reason}'
+            return None
+        self.best = ev
+        q = np.array(q, dtype=float)
+        moved = _pos(axis) - before
+        return ('moves' if np.linalg.norm(q - c) > threshold else 'still'), q, (q - c) / moved
+
+    def _stuck_check(self, n, sign, h, c, threshold):
+        """Forward (the way it was pushed) then back. Returns (verdict, c, column),
+        verdict 'ok' | 'edge' | 'silent', or None when the run ends."""
+        fwd = self._step_check(n, sign * h, c, threshold)
+        if fwd is None:
+            return None
+        f_state, c, f_col = fwd
+        back = self._step_check(n, -sign * h, c, threshold)
+        if back is None:
+            return None
+        b_state, c, b_col = back
+        if f_state == 'moves':
+            return 'ok', c, (f_col + b_col) / 2 if b_state == 'moves' else f_col
+        if b_state == 'moves':
+            # forward refused = at the run's travel limit, not tested: not an edge
+            return ('ok' if f_state == 'refused' else 'edge'), c, b_col
+        return 'silent', c, None
+
+    def _ask_stuck(self, n, kind, sign):
+        """Ask what to do about a stuck axis. 'continue' | 'without' | 'stop'."""
+        way = '+' if sign > 0 else '-'
+        if kind == 'edge':
+            message = (f'{n} no longer moves the signal going {way}, but does going back: '
+                       f'probably the end of its travel. Check it (turn the knob back towards '
+                       f'the middle if so), then continue.')
+            reason = f'{n} at the end of its travel (going {way})?'
+        else:
+            message = (f'{n} no longer moves the signal in either direction: check the motor '
+                       f'and its cable.')
+            reason = f'{n} stopped moving the signal'
+        self.print(f'  {message}')
+        answer = 'stop'
+        if self.ask is not None and not self._stop.is_set():
+            answer = self.ask({'axis': n, 'kind': kind, 'direction': way, 'message': message})
+        if answer not in ('continue', 'without', 'stop') or self._stop.is_set():
+            answer = 'stop'
+        if answer == 'stop':
+            self.end_reason = reason
+        elif answer == 'without':
+            self.without.append(n)
+        self.print(f'  {n}: ' + {'continue': 'continuing', 'without': 'continuing without it',
+                                 'stop': 'stopping'}[answer])
+        return answer
+
+    def _track_moves(self, axes, J, probes, c, goal, noise, excluded=None):
         """Move at the goal from the measured position c, refining J after every move."""
         import numpy as np
         position = self.objective.position
         try:
-            self._track_loop(axes, J, probes, c, goal, noise, position, np)
+            self._track_loop(axes, J, probes, c, goal, noise, position, np, set(excluded or ()))
         finally:
             self._keep_jacobian(J, axes, probes)
 
-    def _track_loop(self, axes, J, probes, c, goal, noise, position, np):
+    def _watch_stuck(self, axes, J, ref, probes, pushed, c, threshold, excluded):
+        """Check every watched axis whose column collapsed (see the module docstring).
+        Returns (c, checked, asked, ended)."""
+        import numpy as np
+        checked = asked = False
+        for i, n in enumerate(axes):
+            if i in excluded or pushed[i] == 0:
+                continue
+            size = probes.get(n, self.steps[n])
+            r = float(np.linalg.norm(ref[:, i]))
+            if r * size <= threshold:            # never clearly responded: a real zero column
+                continue
+            if np.linalg.norm(J[:, i]) >= self.stuck_fraction * r:
+                continue
+            sign = 1.0 if pushed[i] > 0 else -1.0
+            self.print(f'  {n}: its effect faded, checking it alone')
+            # 4 probe sizes move a responsive axis >= 4x the threshold; counting only
+            # > 2x (about 6 sigma) keeps noise from passing for a response
+            res = self._stuck_check(n, sign, 4 * size, c, 2 * threshold)
+            if res is None:
+                return c, True, asked, True
+            verdict, c, col = res
+            checked, pushed[i] = True, 0.0
+            if verdict == 'ok':
+                J[:, i] = ref[:, i] = col
+                self.print(f'  {n} still moves the signal: carrying on')
+                continue
+            if verdict == 'silent' and r * size < 3 * threshold:
+                # its response was never far above the noise: probably a lucky probe of an
+                # axis that does not move these signals, not a dead motor. Set it aside.
+                J[:, i] = ref[:, i] = 0.0
+                excluded.add(i)
+                self.without.append(n)
+                self.print(f'  {n} moves the signal neither way: carrying on without it '
+                           f'(check the motor and cable if it should)')
+                continue
+            J[:, i] = ref[:, i]                  # the stall taught J nothing about the axis
+            asked = True
+            answer = self._ask_stuck(n, verdict, sign)
+            if answer == 'stop':
+                return c, True, True, True
+            if answer == 'without':
+                excluded.add(i)
+        return c, checked, asked, False
+
+    def _track_loop(self, axes, J, probes, c, goal, noise, position, np, excluded):
+        threshold = max(3 * noise, 1e-9)
+        ref = J.copy()                           # each column as last confirmed (stuck checks)
+        pushed = np.zeros(len(axes))             # commanded travel since then
         radius = 1.0                             # trust region, in units of 8x each probe
         best_d = float(np.linalg.norm(c - goal))
         stall = 0
         if self.objective.reached([self.best]):
             self._accept(self.best)
         while self._budget_left():
-            dp = np.linalg.lstsq(J, goal - c, rcond=None)[0]
+            c, checked, asked, ended = self._watch_stuck(axes, J, ref, probes, pushed, c,
+                                                         threshold, excluded)
+            if ended:
+                break
+            if asked:                            # it may have been turned by hand meanwhile
+                ev = self.measure('after question')
+                q = position(ev)
+                if q is None:
+                    self.end_reason = f'signal lost: {ev.reason}'
+                    break
+                self.best, c = ev, np.array(q, dtype=float)
+                stall, radius = 0, 1.0
+            if checked:
+                best_d = float(np.linalg.norm(c - goal))
+            idx = [i for i in range(len(axes)) if i not in excluded]
+            if not idx:
+                self.end_reason = 'no controls left'
+                break
+            dp = np.zeros(len(axes))
+            dp[idx] = np.linalg.lstsq(J[:, idx], goal - c, rcond=None)[0]
             limit = np.array([radius * 8 * probes.get(n, self.steps[n]) for n in axes])
             dp *= min(1.0, float(np.min(limit / np.maximum(np.abs(dp), 1e-12))))
             target = None
@@ -605,6 +804,7 @@ class AlignmentLoop:
                 break
             q = np.array(q, dtype=float)
             step = np.array([_pos(self.axes[n]) - before[n] for n in axes])
+            pushed += step
             if step @ step > 0:                  # Broyden: learn from every real move
                 J += np.outer((q - c) - J @ step, step) / (step @ step)   # in place: kept at the end
             d = float(np.linalg.norm(q - goal))
@@ -684,7 +884,7 @@ class AlignmentLoop:
                 'target_reached': self.target_reached,
                 'end_reason': ('reached' if self.target_reached
                                else self.end_reason or ('stopped' if aborted else '')),
-                'tracked': self.tracked,
+                'tracked': self.tracked, 'without': list(self.without),
                 'jacobian': self.jacobian, 'jacobian_reused': self.jacobian_reused,
                 'aborted': aborted, 'seconds': time.time() - t0}
 

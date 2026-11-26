@@ -21,6 +21,13 @@ Commands (args):
     pause / resume {}        hold before the next measurement (axes stand still)
     stop     {on_abort}      end after the current measurement; then 'best' (default),
                              'start' or 'stay'
+    answer   {choice}        answer the pending question: 'continue', 'without' or 'stop'
+Questions: when a tracked axis seems stuck at the end of its travel (or stopped
+responding), the loop checks it alone and then asks (alignment/loop.py, "Stuck
+axes"). The box shows the question as a banner, state 'asking'; the run holds,
+axes standing still, until answered: continue (checked / turned back by hand),
+continue without that axis, or stop. Stop and E-STOP work as always; nobody
+answering means it simply waits.
 Fields: delay_s (wait after a move before frames count), samples (CoM results per
 camera per measurement), max_evaluations, on_abort, reuse_jacobian (start from the
 partial-derivatives matrix the previous tracking run ended with instead of probing;
@@ -32,7 +39,8 @@ closed, a marker added or moved, an axis frozen or claimed sends a fresh
 redrawn under the user's typing during a run).
 
 Events: catalog, setup, status {state}, evaluation {index, positions, rows, kind?},
-        log {line}, result {summary, rows}, error {message}
+        log {line}, result {summary, rows}, error {message},
+        question {question: {axis, kind, direction, message} or None when answered}
 """
 
 import json
@@ -77,7 +85,7 @@ class AlignerAdapter(DeviceAdapter):
     def __init__(self, address):
         super().__init__(address)
         self.setup = {'levels': [{'rows': [], 'controls': []}], 'fields': dict(DEFAULT_FIELDS)}
-        self.state = 'idle'                 # idle | running | paused | stopping
+        self.state = 'idle'                 # idle | running | paused | asking | stopping
         self.runs_dir = RUNS_DIR            # evaluation logs (tests point it elsewhere)
         self.jacobian = None                # the last tracking run's final matrix (loop summary)
         self.history = []
@@ -87,6 +95,9 @@ class AlignerAdapter(DeviceAdapter):
         self._worker = None
         self._resume = threading.Event()
         self._resume.set()
+        self.question = None                # the loop's pending question (stuck axis)
+        self._answer = None
+        self._answered = threading.Event()
         self._watching = threading.Event()
         self._watcher = None
         self._catalog_key = None
@@ -177,8 +188,10 @@ class AlignerAdapter(DeviceAdapter):
 
     def describe(self):
         return {'type': self.type_name, 'label': self.display_name,
-                'commands': ['set_setup', 'refresh', 'dry_run', 'start', 'pause', 'resume', 'stop'],
+                'commands': ['set_setup', 'refresh', 'dry_run', 'start', 'pause', 'resume', 'stop',
+                             'answer'],
                 'setup': self.setup, 'state': self.state, 'catalog': self.catalog(),
+                'question': self.question,
                 'history': self.history[-HISTORY_KEPT:], 'result': self.result,
                 'jacobian': self._jacobian_info()}
 
@@ -296,6 +309,15 @@ class AlignerAdapter(DeviceAdapter):
                 self._resume.set()
                 self._set_state('running')
             return {'ok': True}
+        if name == 'answer':
+            choice = args.get('choice')
+            if choice not in ('continue', 'without', 'stop'):
+                raise ValueError("choice must be 'continue', 'without' or 'stop'")
+            if self.question is None:
+                raise ValueError('no question is waiting')
+            self._answer = choice
+            self._answered.set()
+            return {'ok': True}
         if name == 'stop':
             loop = self._loop
             if loop is None:
@@ -307,10 +329,30 @@ class AlignerAdapter(DeviceAdapter):
             loop.stop()
             self._set_state('stopping')
             self._resume.set()
+            self._answered.set()             # a pending question: stop answers it
             return {'ok': True}
         raise ValueError(f'unknown command {name!r}')
 
     # ------------------------------------------------------------------ run
+    def _ask(self, question):
+        """AlignmentLoop's ask: show the question, hold until it is answered or the run
+        is stopped. Returns 'continue' | 'without' | 'stop'."""
+        loop = self._loop
+        self._answer = None
+        self._answered.clear()
+        self.question = question
+        self._set_state('asking')
+        self.emit({'type': 'question', 'question': question})
+        while not self._answered.wait(0.2):
+            if loop is None or loop._stop.is_set():
+                break
+        answer = self._answer or 'stop'
+        self.question = None
+        self.emit({'type': 'question', 'question': None})
+        if self.state == 'asking':
+            self._set_state('running' if self._resume.is_set() else 'paused')
+        return answer
+
     def _start(self):
         with self._lock:
             if self.state != 'idle':
@@ -386,7 +428,8 @@ class AlignerAdapter(DeviceAdapter):
                                  on_abort=fields['on_abort'],
                                  log_dir=self.runs_dir / time.strftime('%Y%m%d-%H%M%S'),
                                  who=WHO, print_fn=log,
-                                 jacobian=self.jacobian if fields['reuse_jacobian'] else None)
+                                 jacobian=self.jacobian if fields['reuse_jacobian'] else None,
+                                 ask=self._ask)
             self._loop = loop
             summary = loop.run()
             if summary.get('jacobian'):
@@ -397,13 +440,14 @@ class AlignerAdapter(DeviceAdapter):
             self.emit({'type': 'error', 'message': f'run ended: {error}'})
         finally:
             self._loop = None
+            self.question = None
             for box in boxes:
                 box.release(WHO)
             last = self.history[-1]['rows'] if self.history else []
             self.result = {'summary': {k: v for k, v in (summary or {}).items()
                                        if k in ('best', 'evaluations', 'target_reached',
                                                 'aborted', 'seconds', 'start', 'end_reason',
-                                                'tracked', 'jacobian_reused')},
+                                                'tracked', 'jacobian_reused', 'without')},
                            'error': error, 'rows': last,
                            'steps_used': {n: _num(getattr(a, 'travel_used', 0) - travel0[n])
                                           for n, a in axes.items() if travel0[n] is not None}}

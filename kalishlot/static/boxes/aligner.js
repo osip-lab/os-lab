@@ -41,6 +41,14 @@ export function createAlignerBox(device, container, sendCommand) {
         <input class="al-reuse" type="checkbox"> use previous partial derivatives matrix
         <span class="unit al-jac-info"></span></label>
     </div>
+    <div class="al-question" hidden>
+      <div class="al-q-text"></div>
+      <div class="al-q-actions">
+        <button class="al-q-continue primary" title="I checked it (turned the knob back if needed): go on with this axis">Continue</button>
+        <button class="al-q-without" title="go on with the other axes; this one stays where it is">Continue without it</button>
+        <button class="al-q-stop" title="end the run">Stop</button>
+      </div>
+    </div>
     <div class="al-levels"></div>
     <div class="toolbar">
       <button class="al-add-level" disabled title="a nested inner alignment: coming">+ alignment (nested: coming)</button>
@@ -64,6 +72,7 @@ export function createAlignerBox(device, container, sendCommand) {
   const logLines = [];
 
   let jacobian = device.jacobian ?? null;
+  let question = device.question ?? null;
   const pushSetup = () => send('set_setup', { setup }).catch(() => {});
 
   function showJacobian() {
@@ -74,6 +83,20 @@ export function createAlignerBox(device, container, sendCommand) {
     info.title = `signals: ${jacobian.metrics.join(', ')}\ncontrols: ${jacobian.axes.join(', ')}`;
   }
   $('.al-reuse').onchange = (e) => { setup.fields.reuse_jacobian = e.target.checked; pushSetup(); };
+
+  // ----------------------------------------------------------- question
+  // the run holds until answered (stuck axis: alignment/loop.py "Stuck axes")
+  function showQuestion() {
+    const box = $('.al-question');
+    box.hidden = !question;
+    if (!question) return;
+    $('.al-q-text').textContent = question.message;
+    $('.al-q-without').textContent = `Continue without ${question.axis}`;
+  }
+  const answer = (choice) => send('answer', { choice }).catch(() => {});
+  $('.al-q-continue').onclick = () => answer('continue');
+  $('.al-q-without').onclick = () => answer('without');
+  $('.al-q-stop').onclick = () => answer('stop');
 
   // ------------------------------------------------------------ toolbar
   $('.al-start').onclick = () => send('start').catch(() => {});
@@ -109,7 +132,7 @@ export function createAlignerBox(device, container, sendCommand) {
     const idle = state === 'idle';
     $('.al-start').disabled = !idle;
     $('.al-dry').disabled = !idle;
-    $('.al-pause').disabled = idle || state === 'stopping';
+    $('.al-pause').disabled = idle || state === 'stopping' || state === 'asking';
     $('.al-pause').textContent = state === 'paused' ? 'Resume' : 'Pause';
     $('.al-stop').disabled = idle;
     container.querySelector('.al-levels').classList.toggle('is-disabled', !idle);
@@ -350,7 +373,7 @@ export function createAlignerBox(device, container, sendCommand) {
 
   // ------------------------------------------------------------- stream
   function showAll() {
-    showFields(); showState(); renderLevels();
+    showFields(); showState(); showQuestion(); renderLevels();
     showReport(state === 'idle' ? 'last result' : 'latest measurement');
     renderChart();
   }
@@ -374,6 +397,7 @@ export function createAlignerBox(device, container, sendCommand) {
           : `${s.target_reached ? 'TARGET REACHED' : `target not reached (${s.end_reason || 'budget'})`}`
             + `${s.aborted ? ' (stopped)' : ''}: ${s.evaluations} measurements, ${fmt(s.seconds, 3)} s`
             + (s.tracked ? ' · open-loop axes tracked: they stay where they are' : '')
+            + (s.without?.length ? ` · continued without ${s.without.join(', ')}` : '')
             + (s.jacobian_reused ? ' · previous matrix used, no probes' : ''));
         const steps = Object.entries(event.steps_used ?? {});
         if (steps.length) log('steps used: ' + steps.map(([n, v]) => `${n} ${fmt(v, 6)}`).join(', ')
@@ -387,11 +411,13 @@ export function createAlignerBox(device, container, sendCommand) {
       else if (event.type === 'catalog') { catalog = event.catalog; renderLevels(); }
       else if (event.type === 'dry_run') { lastRows = event.rows; showReport('dry run'); }
       else if (event.type === 'jacobian') { jacobian = event.jacobian; showJacobian(); }
+      else if (event.type === 'question') { question = event.question; showQuestion(); }
       else if (event.type === 'error') status.textContent = `error: ${event.message}`;
     },
     onReattach(describe) {
       setup = structuredClone(describe.setup); catalog = describe.catalog; state = describe.state;
       jacobian = describe.jacobian ?? null;
+      question = describe.question ?? null;
       history = describe.history ?? []; lastRows = describe.result?.rows ?? lastRows;
       logLines.length = 0; history.forEach(logEvaluation); showAll();
     },

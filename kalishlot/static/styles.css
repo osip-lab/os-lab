@@ -959,6 +959,10 @@ select.clipped { border-color: var(--alert); color: var(--alert); }
 .al-control { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 .al-control input[type=number] { width: 6em; }
 .al-chart { margin-top: 6px; }
+.al-question { border: 1px solid var(--amber); border-radius: 4px; margin: 6px 0; padding: 6px 8px;
+  font-size: 12px; }
+.al-question .al-q-text { margin-bottom: 6px; }
+.al-question .al-q-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .al-svg { width: 100%; max-width: 560px; height: auto; display: block; }
 .al-svg .al-ct { fill: var(--text); font: 12px var(--font-ui); }
 .al-svg .al-tick { fill: var(--muted); font: 10px var(--font-data); }

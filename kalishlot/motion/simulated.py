@@ -16,6 +16,10 @@ The *true* position differs from the commanded one by:
 - step jitter: `step_jitter` = relative std of a move's length (open loop):
   every move covers delta * (1 + N(0, step_jitter)), so the landing error
   grows with the move, unlike repeatability_sigma (a fixed error per move).
+- mechanical stops: `stops=(lo, hi)` in true position; a move past one ends
+  there while the command (an open-loop counter) carries on, like a Picomotor
+  stalling at the end of its travel. Change `stops` at run time to imitate a
+  person turning the knob back.
 
 What read_position() reports depends on the device type being imitated:
 - closed_loop=True: a real sensor, true position + N(0, sensor_noise);
@@ -37,7 +41,7 @@ class SimulatedAxis(Axis):
                  closed_loop=False, backlash=0.0, repeatability_sigma=0.0,
                  drift_per_s=0.0, sensor_noise=0.0, can_home=False, seed=None,
                  now=time.monotonic, known_on_open=True, backward_scale=1.0, step_jitter=0.0,
-                 absolute=True):
+                 absolute=True, stops=None):
         self.info = AxisInfo(name, units, kind, has_readback or closed_loop, closed_loop, can_home,
                              absolute)
         self.backlash = float(backlash)
@@ -47,6 +51,7 @@ class SimulatedAxis(Axis):
         self.known_on_open = known_on_open
         self.backward_scale = float(backward_scale)
         self.step_jitter = float(step_jitter)
+        self.stops = stops
         self._rng = np.random.default_rng(seed)
         self._now = now
         self._commanded = float(start)
@@ -103,6 +108,8 @@ class SimulatedAxis(Axis):
             self._true = target - self._last_dir * self.backlash / 2
         if self.repeatability_sigma:
             self._true += float(self._rng.normal(0, self.repeatability_sigma))
+        if self.stops is not None:
+            self._true = min(max(self._true, self.stops[0]), self.stops[1])
         self.moves += 1
         self.last_move_t = self._now()
 

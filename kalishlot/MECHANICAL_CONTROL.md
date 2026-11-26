@@ -816,6 +816,13 @@ python alignment/visualize_alignment_sim.py  # GIF: loop aligning a cavity with 
   sensor, and the detection missed them. The config now declares `'motor_type': 'Standard'`; open() sets
   an undetected channel to it (nQM3, never moves) and refuses a channel that reports the other type.
 - Next: decide what they move, measure travel and steps per um on the camera, then set real limits.
+- **End of travel (2026-11-26):** no switch tells it, and the counter keeps counting while the motor
+  stalls. The tracking loop watches each axis's column of the partial-derivatives matrix. When one that
+  clearly responded fades, it steps that axis alone forward then back, 4 probe sizes each. If it moves
+  the spots only going back, that is an edge, and the aligner box shows a banner: continue (checked /
+  turned back by hand), continue without the axis, or stop. The run holds until answered. Columns
+  that never responded are not watched, so an axis that moves nothing is no false alarm
+  (`alignment/loop.py`, "Stuck axes"; simulated stops: `SimulatedAxis(stops=...)`).
 
 ### Lab, 2026-10-19: live capture from the running streams
 - **What was added:**
