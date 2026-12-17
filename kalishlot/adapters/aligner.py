@@ -5,7 +5,8 @@ user describes an alignment as a table of signals with goals plus the
 controls it may move (alignment/recipe.py); the box runs it with
 alignment/loop.py's AlignmentLoop, in this process:
 - signals come from the open boxes through alignment/signals.py (so far the
-  cameras' centre of mass), measured in-process, newest frames only;
+  cameras' centre of mass and the brightness of a blinking beam), measured
+  in-process, from frames taken after the move only;
 - controls are the SafeAxis objects of open motion-axes boxes, which the run
   claims (MotionAxesAdapter.claim): every safety rule binds the loop, the jog
   box refuses other moves meanwhile, and its E-STOP still stops everything.
@@ -29,7 +30,8 @@ axes standing still, until answered: continue (checked / turned back by hand),
 continue without that axis, or stop. Stop and E-STOP work as always; nobody
 answering means it simply waits.
 Fields: delay_s (wait after a move before frames count), samples (CoM results per
-camera per measurement), max_evaluations, on_abort, reuse_jacobian (start from the
+camera per measurement), frames_s (the brightness signal's window per measurement:
+its brightest frame counts, so cover at least one blink), max_evaluations, on_abort, reuse_jacobian (start from the
 partial-derivatives matrix the previous tracking run ended with instead of probing;
 it is kept with the box's settings, so it survives a restart).
 A result reports the steps (travel) each control used in that run.
@@ -52,12 +54,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # kalishlot/: alignment, motion
 from alignment import recipe  # noqa: E402
 from alignment.loop import AlignmentLoop  # noqa: E402
-from alignment.signals import ComSignals, SignalSet, resolve_value  # noqa: E402
+from alignment.signals import ComSignals, PeakSignals, SignalSet, resolve_value  # noqa: E402
 
 from .base import DeviceAdapter  # noqa: E402
 
 RUNS_DIR = Path(__file__).resolve().parents[1] / 'alignment' / 'runs'
-DEFAULT_FIELDS = {'delay_s': 0.3, 'samples': 10, 'max_evaluations': 80, 'on_abort': 'best',
+DEFAULT_FIELDS = {'delay_s': 0.3, 'samples': 10, 'frames_s': 1.0, 'max_evaluations': 80,
+                  'on_abort': 'best',
                   'reuse_jacobian': False}
 ON_ABORT = ('best', 'start', 'stay')
 HISTORY_KEPT = 300          # evaluations kept for a box that re-attaches mid-run
@@ -211,6 +214,7 @@ class AlignerAdapter(DeviceAdapter):
         f = dict(DEFAULT_FIELDS, **(self.setup.get('fields') or {}))
         f['delay_s'] = max(float(f['delay_s']), 0.0)
         f['samples'] = max(int(f['samples']), 1)
+        f['frames_s'] = min(max(float(f['frames_s']), 0.05), 5.0)
         f['max_evaluations'] = max(int(f['max_evaluations']), 1)
         f['reuse_jacobian'] = bool(f.get('reuse_jacobian'))
         if f['on_abort'] not in ON_ABORT:
@@ -218,7 +222,8 @@ class AlignerAdapter(DeviceAdapter):
         return f
 
     def _signal_set(self, fields):
-        return SignalSet(self._devices, [ComSignals(samples=fields['samples'])])
+        return SignalSet(self._devices, [ComSignals(samples=fields['samples']),
+                                         PeakSignals(window_s=fields['frames_s'])])
 
     def _level(self):
         levels = self.setup.get('levels') or []
@@ -239,8 +244,10 @@ class AlignerAdapter(DeviceAdapter):
         values = {}
         for i, r in enumerate(level['rows']):
             spec = r.get('value') or {}
-            if r['goal'] in ('max', 'min') and spec.get('kind') not in ('number',):
-                continue                     # no "good enough" threshold
+            if r['goal'] in ('max', 'min') and not (spec.get('kind') == 'number'
+                                                    and recipe._is_number(spec.get('value'))):
+                continue                     # no "good enough" threshold (the box sends a
+                                             # blank one as {'kind': 'number'}, no value)
             values[i] = resolve_value(spec, r['signal'], devices, start.metrics)
         return values, start
 

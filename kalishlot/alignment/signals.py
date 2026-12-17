@@ -14,6 +14,10 @@ using only frames taken after host time `since`.
 Providers so far:
     ComSignals    camera centre of mass: com_x, com_y (uncropped sensor px,
                   the markers' units) and com_counts (summed weights)
+    PeakSignals   camera brightness of a blinking beam: p99_peak, the 99th
+                  percentile pixel value of the brightest frame in a window of
+                  window_s (counts). For maximizing coupling by the
+                  transmitted beam, which only shows in some frames
 Later: the live measurement's metrics (intensity, ellipticity, splitting,
 via adapters/live_measure.py) and spectrum signals. Add a provider class and
 list it in PROVIDERS; the aligner box offers its signals by itself.
@@ -25,8 +29,10 @@ Target values (resolve_value) are resolved once, when a run starts:
 """
 
 import statistics
+import threading
 import time
 
+from adapters.frame_stats import percentile, quantile_subsample
 from alignment.metrics import CaptureMetrics, Metric
 from alignment.targets import find_marker
 
@@ -137,7 +143,121 @@ class ComSignals:
         return out
 
 
-PROVIDERS = (ComSignals,)
+class _PeakCollector:
+    """A frame tap (adapters/camera_base.py) keeping a quantile subsample of
+    every frame that arrives between host times `since` and `until`.
+
+    Runs in the camera's frame thread, so it only copies the subsample
+    (~0.5 MB, a fraction of a millisecond); the percentiles are worked out in
+    the measuring thread. The subsample is copied because a camera may reuse
+    its frame buffers."""
+
+    def __init__(self, since, until, max_frames):
+        self.since, self.until, self.max_frames = since, until, max_frames
+        self.subsamples = []
+        self.done = threading.Event()        # a frame after `until` arrived
+
+    def __call__(self, frame):
+        t = time.time()
+        if t < self.since:
+            return
+        if t > self.until:
+            self.done.set()
+            return
+        if len(self.subsamples) < self.max_frames:
+            self.subsamples.append(quantile_subsample(frame).copy())
+
+
+class PeakSignals:
+    """Brightness of a blinking beam, per open camera (an adapter with frame taps).
+
+    p99_peak: the 99th percentile pixel value of each frame taken in a window
+    of window_s, and of those the highest. Why per frame and then the highest,
+    rather than the 99th percentile of all the window's pixels together: the
+    transmitted beam blinks (it is only there while the cavity is resonant
+    during the scan). Pooled over frames, its pixels are diluted by every dark
+    frame, so the pooled 99th percentile reads the background as soon as the
+    beam is in too few frames, and it would rise with how often the beam
+    shows rather than with how bright it is. The brightest frame's 99th
+    percentile is the height of the blink.
+    The window should cover at least one blink (one scan period); the alignment
+    loop measures the scatter between repeated measurements itself.
+    The 99th percentile is the beam only while the beam covers more than 1% of
+    the frame: crop the camera to it (ROI) when it is smaller. It stops rising
+    at saturation (the camera's full scale).
+    Every frame counts, the camera box's display trigger and play/pause
+    aside: a paused camera has no frames, and the signal is then invalid.
+    """
+
+    name = 'peak'
+    QUANTITIES = {'p99_peak': 'counts'}
+    MAX_FRAMES = 500             # 0.5 MB each: 250 MB at worst (5 s at 100 frames/s)
+
+    def __init__(self, window_s=1.0, min_frames=2, timeout_s=5.0):
+        self.window_s = float(window_s)
+        self.min_frames = int(min_frames)
+        self.timeout_s = float(timeout_s)
+
+    @staticmethod
+    def _is_camera(adapter):
+        return hasattr(adapter, 'add_frame_tap') and hasattr(adapter, 'com_command')
+
+    def available(self, devices):
+        out = []
+        for device_id, adapter in devices.items():
+            if not self._is_camera(adapter):
+                continue
+            short = device_id.split(':')[0].replace('_camera', '')
+            for q, unit in self.QUANTITIES.items():
+                out.append({'id': f'{device_id}/{q}', 'device_id': device_id, 'unit': unit,
+                            'label': f'{short} brightest-frame 99% ({device_id.split(":", 1)[-1]})'})
+        return out
+
+    def owns(self, signal_id, devices):
+        device_id, quantity = split_id(signal_id)
+        return quantity in self.QUANTITIES and self._is_camera(devices.get(device_id))
+
+    def prepare(self, ids, devices):
+        for device_id in {split_id(i)[0] for i in ids}:
+            if devices.get(device_id) is None:
+                raise RuntimeError(f'camera {device_id} is not open')
+
+    def measure(self, ids, devices, since):
+        until = since + self.window_s
+        collectors = {}
+        out = {}
+        for i in ids:
+            device_id, _ = split_id(i)
+            adapter = devices.get(device_id)
+            if adapter is None:
+                out[i] = Metric(i, reason='camera closed')
+            elif device_id not in collectors:
+                collectors[device_id] = (adapter, _PeakCollector(since, until, self.MAX_FRAMES))
+        try:
+            for adapter, collector in collectors.values():
+                adapter.add_frame_tap(collector)
+            for adapter, collector in collectors.values():
+                # the window, then one more frame to know it is over
+                collector.done.wait(max(until - time.time(), 0.0) + self.timeout_s)
+        finally:
+            for adapter, collector in collectors.values():
+                adapter.remove_frame_tap(collector)
+        for i in ids:
+            if i in out:
+                continue
+            device_id, _ = split_id(i)
+            frames = list(collectors[device_id][1].subsamples)
+            if len(frames) < self.min_frames:
+                out[i] = Metric(i, n=len(frames),
+                                reason=f'{len(frames)} frames in {self.window_s:g} s '
+                                       f'(camera paused or too slow?)')
+                continue
+            values = [percentile(f, 99) for f in frames]
+            out[i] = Metric(i, value=max(values), n=len(values), valid=True)
+        return out
+
+
+PROVIDERS = (ComSignals, PeakSignals)
 
 
 class SignalSet:

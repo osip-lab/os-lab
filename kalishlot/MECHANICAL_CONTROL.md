@@ -914,13 +914,17 @@ The GUI for the loop: `adapters/aligner.py` + `static/boxes/aligner.js`, a virtu
   `tolerances` the old single combined tolerance applies (the script, MarkerTarget, the simulations).
 - **Signals** come from providers in `alignment/signals.py`; so far `ComSignals` (every open camera's
   com_x, com_y, com_counts, read in-process with `com_samples`, the same reduction as the script's
-  `ComMeasure`). A new kind of signal = a provider class listed in `PROVIDERS`.
+  `ComMeasure`) and `PeakSignals` (2026-12-17: every open camera's `p99_peak`, the 99th percentile
+  pixel value of the brightest frame in a window of `frames_s`, for maximizing coupling by the
+  blinking transmitted beam; per frame then the highest, because pooled over frames the blinks are
+  diluted by the dark frames; the beam must cover >1% of the frame, so crop to it). A new kind of
+  signal = a provider class listed in `PROVIDERS`.
 - **Axes stay owned by their motion box.** A run claims the boxes of its controls
   (`MotionAxesAdapter.claim`): the jog box refuses other moves and shows "in use by aligner"; E-STOP
   always works and ends the run at the next measurement. A run does not start with E-stopped controls
   (the loop would otherwise take every refused move for the edge of the range and carry on quietly).
 - Dry run (measure once, per-row miss, nothing moves), Start / Pause (before the next measurement) /
-  Resume / Stop (then return to best, to start, or stay). Fields: delay, samples, max evaluations. Per
+  Resume / Stop (then return to best, to start, or stay). Fields: delay, samples, frames (s), max evaluations. Per
   evaluation the box shows the positions and per-row misses, a chart of the worst miss in units of
   tolerance, and the loop's log. Every run logs to `alignment/runs/<time>/evaluations.jsonl`. The setup
   persists with the box's settings.

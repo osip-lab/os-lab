@@ -35,6 +35,8 @@ export function createAlignerBox(device, container, sendCommand) {
         <input class="al-f" data-f="delay_s" type="number" step="any" min="0"> <span class="unit">s</span></label>
       <label class="field" title="centre-of-mass results per camera per measurement (median)">samples
         <input class="al-f" data-f="samples" type="number" step="1" min="1"></label>
+      <label class="field" title="brightest-frame 99% signal: frames are taken over this long per measurement and the brightest counts — cover at least one blink (one scan period)">frames
+        <input class="al-f" data-f="frames_s" type="number" step="any" min="0.05" max="5"> <span class="unit">s</span></label>
       <label class="field" title="measurement budget of one run">max evals
         <input class="al-f" data-f="max_evaluations" type="number" step="1" min="1"></label>
       <label class="field al-jac" title="start from the partial-derivatives matrix the previous run ended with: no probes. The run still refines it after every move.">

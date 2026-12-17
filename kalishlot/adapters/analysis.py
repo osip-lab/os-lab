@@ -57,6 +57,7 @@ import time
 import numpy as np
 
 from .base import DeviceAdapter
+from .frame_stats import frame_levels
 
 WINDOW_CHOICES_S = (10, 30, 60, 120, 300, 600, 1800, 3600)
 DEFAULT_WINDOW_S = 60
@@ -69,9 +70,6 @@ MAX_SHOWN = 1200           # points per row per chart event (min/max per bucket 
 STORE_BINS = 4000          # scope rows: min/max bins kept per window
 SCOPE_BACKFILL_S = 60.0    # the scope rings hold ~70 s; fill a new row from them
 FRAME_SAMPLE_S = 0.1       # camera frames measured here: at most 10 per second
-# Pixels to measure the quantiles on. A quarter of a million pins them far
-# tighter than the shot noise between two frames does; see frame_values().
-QUANTILE_SAMPLES = 250_000
 MAX_POINTS = 200_000       # hard cap per row, whatever the window
 COLORS = ['#4e9ad6', '#e0a040', '#5cb85c', '#d9534f', '#b07cd8', '#46c1c1',
           '#e07bb4', '#c8c85a', '#9aa1b5', '#ff8c42', '#7fb2ff', '#a8e06c']
@@ -99,25 +97,11 @@ FRAME_QUANTITIES = [k for k, (_, _, source) in CAMERA_QUANTITIES.items() if sour
 
 
 def frame_values(frame):
-    """{quantity: value} of everything FRAME_QUANTITIES computes from one frame.
-
-    Why these three, on a beam image:
-      median  the background, and with it the camera's own offset and any stray
-              room light: the baseline everything else should be read against
-      p99     the beam itself, without being at the mercy of one hot pixel the
-              way the maximum is
-      max     saturation: the one value that says the frame has stopped being a
-              measurement
-    The quantiles are measured on a regular subsample, the maximum on every
-    pixel. Measured on a 2048x2048 frame: the exact quantiles cost ~46 ms, the
-    subsampled ones ~4 ms and differ by ~0.07%, while the maximum costs 1.4 ms
-    on the whole frame and is the one statistic a subsample would get badly
-    wrong, because it exists to catch the single hot spot.
-    """
-    step = max(1, int(np.sqrt(frame.size / QUANTILE_SAMPLES)))
-    median, p99 = np.percentile(frame[::step, ::step], (50, 99))
-    return {'levels.median': float(median), 'levels.p99': float(p99),
-            'levels.max': float(frame.max())}
+    """{quantity: value} of everything FRAME_QUANTITIES computes from one frame
+    (what the three numbers mean: adapters/frame_stats.py)."""
+    levels = frame_levels(frame)
+    return {'levels.median': levels['median'], 'levels.p99': levels['p99'],
+            'levels.max': levels['max']}
 
 
 class FrameTap:
