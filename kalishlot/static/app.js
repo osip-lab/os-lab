@@ -31,7 +31,9 @@ document.body.classList.toggle('satellite', SATELLITE_ID !== null);
 const grid = SATELLITE_ID !== null ? null : GridStack.init({
   cellHeight: 90,
   margin: 8,
-  float: true,
+  // Compact: boxes rise to fill gaps. With float the grid grew without end
+  // when a box was dragged to the bottom edge (auto-scroll -> more room -> ...).
+  float: false,
   handle: '.box-header',
 });
 
