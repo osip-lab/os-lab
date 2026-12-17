@@ -379,6 +379,20 @@ the open devices can measure. To make a device's quantity alignable, add a provi
 `PROVIDERS`. It must measure only data taken after `since` (host time) and read the adapter
 in-process. `ComSignals` (camera centre of mass) is the example.
 
+## A new quantity for the analysis box
+
+The analysis box (`adapters/analysis.py` + `static/boxes/analysis.js`) plots chosen
+numbers of the open boxes against time, one row per line. It lists by itself what
+each open box offers (`quantities_of(adapter)`: `{'key', 'label', 'unit'}`) and
+records it in its own sampler thread, in-process. To offer a new device's numbers:
+add a branch to `quantities_of` and read it in `_tick` - from the adapter's own
+events through a listener (the cameras: `camera_value`), from its data buffers (the
+scope's rings: `_read_scope`, min/max per bin so peaks survive any window), or by
+polling (motion axis positions). A missing value is `None` (a gap), never 0. Lines
+share a y axis per unit (first unit left, second right, a third is not drawn), so
+give comparable quantities the same unit string (lengths in `um`).
+`python kalishlot/test_analysis.py` tests it without hardware.
+
 ## Step 4 — test without hardware first
 
 `adapters/dummy_camera.py` exists exactly for this: a synthetic device

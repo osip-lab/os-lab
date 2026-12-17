@@ -7,6 +7,7 @@ import { createPicoScopeBox } from './boxes/picoscope.js';
 import { createRigolDGBox } from './boxes/rigol_dg.js';
 import { createMotionAxesBox } from './boxes/motion_axes.js';
 import { createAlignerBox } from './boxes/aligner.js';
+import { createAnalysisBox } from './boxes/analysis.js';
 import { createSyncedPipelineBox } from './boxes/synced_pipeline.js';
 import { initLogger, openLogger, toggleLogger } from './boxes/logger.js';
 import { initIdle } from './boxes/idle.js';
@@ -19,6 +20,7 @@ const BOX_RENDERERS = {
   rigol_dg: createRigolDGBox,
   motion_axes: createMotionAxesBox,
   aligner: createAlignerBox,
+  analysis: createAnalysisBox,
   picoscope: createPicoScopeBox,
   synced_pipeline: createSyncedPipelineBox,
 };

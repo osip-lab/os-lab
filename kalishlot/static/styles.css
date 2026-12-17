@@ -976,3 +976,16 @@ select.clipped { border-color: var(--alert); color: var(--alert); }
 .al-log { font: 11px/1.35 var(--font-data); color: var(--muted); background: var(--well); border: 1px solid var(--line-soft);
           border-radius: 4px; padding: 4px 6px; max-height: 160px; overflow: auto; margin: 6px 0 2px; white-space: pre; }
 .al-log:empty { display: none; }
+
+/* ------------------------------------------------------------ Analysis box */
+.an-rows { border-collapse: collapse; font-size: 12px; }
+.an-rows td { padding: 1px 4px; vertical-align: middle; white-space: nowrap; }
+.an-rows select { max-width: 16em; }
+.an-rows input[type=color] { width: 22px; height: 18px; padding: 0; border: 0; background: none; vertical-align: middle; }
+.an-rows tr.an-off td:not(:first-child) { opacity: 0.4; }
+.an-value { font-family: var(--font-data); display: inline-block; min-width: 7em; }
+.an-note { color: var(--amber); font-size: 11px; margin-left: 4px; }
+.an-axes:empty { display: none; }
+.an-lim { width: 6em; }
+.an-chart { flex: 1; min-height: 120px; position: relative; overflow: hidden;
+            background: var(--well); border-radius: 6px; }

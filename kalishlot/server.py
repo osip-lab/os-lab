@@ -43,6 +43,7 @@ from pydantic import BaseModel
 
 import crash_log
 from adapters.aligner import AlignerAdapter
+from adapters.analysis import AnalysisAdapter
 from adapters.basler import BaslerCameraAdapter
 from adapters.dummy_camera import DummyCameraAdapter
 from adapters.live_measure import LiveMeasureAdapter
@@ -53,7 +54,7 @@ from adapters.synced_pipeline import SyncedPipelineAdapter
 
 _ADAPTERS = [DummyCameraAdapter, BaslerCameraAdapter,
              RigolDGAdapter, PicoScopeAdapter, SyncedPipelineAdapter,
-             MotionAxesAdapter, LiveMeasureAdapter, AlignerAdapter]
+             MotionAxesAdapter, LiveMeasureAdapter, AlignerAdapter, AnalysisAdapter]
 
 # XIMEA is optional where the others are not: its Python package is not on
 # PyPI and has to be copied out of the XIMEA Software Package by hand (see
@@ -71,7 +72,7 @@ JPEG_QUALITY = 80
 FRAME_POLL_S = 1 / 30  # how often each websocket checks for a newer frame
 # bulky periodic data events: a slow viewer gets only the newest one, so a
 # stalled browser tab can never build a backlog (same rule as video frames)
-COALESCE_EVENT_TYPES = {'scope_data', 'brightness', 'levels'}
+COALESCE_EVENT_TYPES = {'scope_data', 'brightness', 'levels', 'traces'}
 
 # ------------------------------------------------------------ idle watchdog
 # Seconds of inactivity before the browser gets a shutdown warning; the
@@ -622,6 +623,9 @@ LiveMeasureAdapter.registry = staticmethod(lambda: (devices, loans))
 # the aligner box measures from the camera boxes and moves the motion boxes' axes
 AlignerAdapter.registry = staticmethod(lambda: (devices, loans))
 AlignerAdapter.activity = staticmethod(lambda: note_activity())
+# the analysis box plots numbers of the other boxes, labelled with their free-text names
+AnalysisAdapter.registry = staticmethod(lambda: (devices, loans))
+AnalysisAdapter.names = staticmethod(lambda: dict(layout['names']))
 
 
 class LendRequest(BaseModel):
