@@ -130,29 +130,12 @@ Conventions the existing frontend already understands:
   translates onto the sensor. Everything else in the box (fit results, the
   guess circle, the cross-sections) is in those same current-frame pixels; the
   guess is carried across a crop and dropped when it falls outside.
-- **Intensity monitor** (cameras): `CameraLevelsMixin` in
-  `adapters/camera_levels.py`, already mixed into `CameraAdapterBase` — a new
-  camera inherits it and needs no work. Commands `levels_on` / `levels_off`,
-  events `levels_status` and the periodic `levels`, which carries the whole
-  visible window (median / 99th percentile / maximum pixel value — the box
-  draws only the p99 today, on a fixed 0..`levels_max` axis and with a dashed
-  line at its 10 s mean; the other two are one commented-out line each in
-  `LEVELS_SERIES` in camera.js, and each drawn series gets its own mean line) rather than the newest point: `levels` is in `COALESCE_EVENT_TYPES`, so a dropped event
-  must cost a stalled viewer a late redraw and never a hole in the trace.
-  Times are sent as **seconds before now**, so nothing depends on the
-  browser's clock matching the server's. Three rules worth keeping:
-  - **the quantiles are subsampled, the maximum is not.** On a 2048x2048
-    frame the exact quantiles cost ~46 ms in the camera's own thread against
-    ~4 ms subsampled, for a 0.07% difference — but the maximum exists to
-    catch saturation, and subsampling would miss the one hot spot;
-  - **sampling is throttled** (`LEVELS_SAMPLE_INTERVAL_S`, with a 10%
-    tolerance so the throttle does not beat against the frame period), so a
-    100 Hz camera does not pay for a 10 Hz question;
-  - **a point is aged off when the window is sent, not only when it is
-    appended** — nothing appends on a paused camera, and the chart's x axis
-    means "seconds ago".
-  The window is never saved; it is deliberately not in `settings_snapshot()`,
-  and an ROI change clears it, because the pixels being measured changed.
+- **Frame taps** (cameras): `add_frame_tap(callback)` / `remove_frame_tap`
+  on `CameraAdapterBase`; `callback(frame)` runs in the frame thread for every
+  frame (after the ROI crop, before the display trigger). For in-process
+  consumers that compute their own numbers from the image without a feature in
+  the camera box: the analysis box's intensity (median / 99% / max) is one. A
+  tap only keeps a reference; the work happens in the consumer's own thread.
 - **Markers** (cameras): `CameraMarkersMixin` in `adapters/camera_markers.py`,
   already mixed into `CameraAdapterBase`. One command, `set_markers`, replaces
   the whole list (the box sends it after every add / rename / show-hide /
@@ -386,7 +369,10 @@ numbers of the open boxes against time, one row per line. It lists by itself wha
 each open box offers (`quantities_of(adapter)`: `{'key', 'label', 'unit'}`) and
 records it in its own sampler thread, in-process. To offer a new device's numbers:
 add a branch to `quantities_of` and read it in `_tick` - from the adapter's own
-events through a listener (the cameras: `camera_value`), from its data buffers (the
+events through a listener (the cameras' fit and centre of mass: `camera_value`),
+from the camera frames themselves through a frame tap (`FRAME_QUANTITIES` and
+`frame_values`: a new number from the image is one entry in each, no camera-box
+feature needed), from its data buffers (the
 scope's rings: `_read_scope`, min/max per bin so peaks survive any window), or by
 polling (motion axis positions). A missing value is `None` (a gap), never 0. Lines
 share a y axis per unit (first unit left, second right, a third is not drawn), so

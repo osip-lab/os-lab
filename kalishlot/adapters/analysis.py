@@ -8,11 +8,19 @@ same thing in every window; nothing is written to disk (the box exports a CSV
 of the window on request).
 
 Where the numbers come from (catalog() lists what the open boxes offer):
-  cameras  the box's own events, read through a listener on the camera adapter
-           (fit: widths, ratio, centre, angle, amplitude; centre of mass;
-           intensity monitor: median, p99, max). A row turns the camera's fit /
-           centre of mass / intensity monitor on when it is set up, as the
-           aligner does for the centre of mass; the camera box shows it.
+  cameras  two kinds of quantity.
+           Computed here, from the frames themselves (FRAME_QUANTITIES:
+           intensity median, p99, max): a frame tap on the camera hands this
+           box the newest frame and the sampler measures it at FRAME_SAMPLE_S,
+           in this box's thread. Nothing to switch on in the camera box, and
+           no camera-box feature needed for it: a new number worked out from
+           the image is one entry in FRAME_QUANTITIES and one line in
+           frame_values().
+           Read from the camera's own events, through a listener (fit: widths,
+           ratio, centre, angle, amplitude; centre of mass): these are the
+           camera box's features, already computed in its own threads, and a
+           row turns them on as the aligner does for the centre of mass; the
+           camera box shows it.
            Lengths are in um (the camera's PIXEL_SIZE_MM), so two cameras with
            different pixels compare directly. Fit and fit-centre coordinates
            are in the current frame (the ROI); centre of mass is in whole-sensor
@@ -26,7 +34,7 @@ A failed fit, a spot-less frame, a closed box or a restarted scope stream is a
 gap (None), never a zero.
 
 Times are host time.time(); the chart event sends seconds BEFORE now, so the
-browser's clock does not matter (like the camera's intensity monitor).
+browser's clock does not matter.
 
 Setup (persisted with the box's settings):
     {'rows': [{'id', 'device_id', 'quantity', 'color', 'visible'}],
@@ -60,12 +68,17 @@ AXIS_POLL_S = 0.25         # motion axis positions
 MAX_SHOWN = 1200           # points per row per chart event (min/max per bucket beyond)
 STORE_BINS = 4000          # scope rows: min/max bins kept per window
 SCOPE_BACKFILL_S = 60.0    # the scope rings hold ~70 s; fill a new row from them
+FRAME_SAMPLE_S = 0.1       # camera frames measured here: at most 10 per second
+# Pixels to measure the quantiles on. A quarter of a million pins them far
+# tighter than the shot noise between two frames does; see frame_values().
+QUANTILE_SAMPLES = 250_000
 MAX_POINTS = 200_000       # hard cap per row, whatever the window
 COLORS = ['#4e9ad6', '#e0a040', '#5cb85c', '#d9534f', '#b07cd8', '#46c1c1',
           '#e07bb4', '#c8c85a', '#9aa1b5', '#ff8c42', '#7fb2ff', '#a8e06c']
 
-# camera quantities: key -> (label, unit, feature, how to read it)
-#   feature: the camera mode the row needs on ('fit', 'com', 'levels')
+# camera quantities: key -> (label, unit, source)
+#   source: 'fit' / 'com' = the camera feature the row switches on and reads;
+#           'frame' = computed here from the frames (frame_values)
 CAMERA_QUANTITIES = {
     'fit.w_major': ('fit w_major', 'um', 'fit'),
     'fit.w_minor': ('fit w_minor', 'um', 'fit'),
@@ -77,15 +90,60 @@ CAMERA_QUANTITIES = {
     'com.x': ('CoM x (sensor)', 'um', 'com'),
     'com.y': ('CoM y (sensor)', 'um', 'com'),
     'com.counts': ('CoM counts', 'counts', 'com'),
-    'levels.median': ('intensity median', 'counts', 'levels'),
-    'levels.p99': ('intensity 99%', 'counts', 'levels'),
-    'levels.max': ('intensity max', 'counts', 'levels'),
+    # the 'levels.' keys are the names saved setups already use
+    'levels.median': ('intensity median', 'counts', 'frame'),
+    'levels.p99': ('intensity 99%', 'counts', 'frame'),
+    'levels.max': ('intensity max', 'counts', 'frame'),
 }
-LEVELS_INDEX = {'levels.median': 1, 'levels.p99': 2, 'levels.max': 3}
+FRAME_QUANTITIES = [k for k, (_, _, source) in CAMERA_QUANTITIES.items() if source == 'frame']
+
+
+def frame_values(frame):
+    """{quantity: value} of everything FRAME_QUANTITIES computes from one frame.
+
+    Why these three, on a beam image:
+      median  the background, and with it the camera's own offset and any stray
+              room light: the baseline everything else should be read against
+      p99     the beam itself, without being at the mercy of one hot pixel the
+              way the maximum is
+      max     saturation: the one value that says the frame has stopped being a
+              measurement
+    The quantiles are measured on a regular subsample, the maximum on every
+    pixel. Measured on a 2048x2048 frame: the exact quantiles cost ~46 ms, the
+    subsampled ones ~4 ms and differ by ~0.07%, while the maximum costs 1.4 ms
+    on the whole frame and is the one statistic a subsample would get badly
+    wrong, because it exists to catch the single hot spot.
+    """
+    step = max(1, int(np.sqrt(frame.size / QUANTILE_SAMPLES)))
+    median, p99 = np.percentile(frame[::step, ::step], (50, 99))
+    return {'levels.median': float(median), 'levels.p99': float(p99),
+            'levels.max': float(frame.max())}
+
+
+class FrameTap:
+    """Keeps the newest frame of one camera (a frame tap: see camera_base).
+
+    Called in the camera's frame thread, so it only stores a reference; the
+    sampler measures it. The cameras hand out a new array per frame, so the
+    reference stays valid after the next frame arrives.
+    """
+
+    def __init__(self, adapter):
+        self.adapter = adapter
+        self.frame = None
+        self.time = 0.0
+        self.seq = 0                 # frames seen
+        self.measured_seq = 0        # the newest frame measured so far
+        self.measured_time = 0.0
+        self.shape = None            # of the last frame measured
+
+    def __call__(self, frame):
+        self.frame, self.time = frame, time.time()
+        self.seq += 1
 
 
 def is_camera(adapter):
-    return all(hasattr(adapter, a) for a in ('fit_command', 'com_command', 'levels_command'))
+    return all(hasattr(adapter, a) for a in ('fit_command', 'com_command', 'add_frame_tap'))
 
 
 def is_scope(adapter):
@@ -159,8 +217,6 @@ def camera_value(quantity, event, pixel_um):
             return event.get('counts')
         coord = event.get('sensor_x' if name == 'x' else 'sensor_y')
         return None if coord is None else coord * pixel_um
-    if feature == 'levels' and kind == 'levels_status' and not event.get('enabled'):
-        return None
     return ...
 
 
@@ -245,6 +301,7 @@ class AnalysisAdapter(DeviceAdapter):
         self.traces = {}             # row id -> Trace
         self._lock = threading.Lock()
         self._camera_listeners = {}         # camera device_id -> (adapter, queue)
+        self._frame_taps = {}               # camera device_id -> FrameTap
         self._running = threading.Event()
         self._thread = None
         self._catalog_key = None
@@ -266,6 +323,9 @@ class AnalysisAdapter(DeviceAdapter):
         for adapter, listener in self._camera_listeners.values():
             adapter.remove_listener(listener)
         self._camera_listeners.clear()
+        for tap in self._frame_taps.values():
+            tap.adapter.remove_frame_tap(tap)
+        self._frame_taps.clear()
 
     def settings_snapshot(self):
         return {'setup': self.setup}
@@ -416,6 +476,7 @@ class AnalysisAdapter(DeviceAdapter):
             traces = list(self.traces.values())
             self._attach(traces, devices, now)
             self._drain_cameras(traces, now)
+            self._sample_frames(traces)
             for trace in traces:
                 adapter = devices.get(trace.device_id)
                 if adapter is None:
@@ -445,8 +506,10 @@ class AnalysisAdapter(DeviceAdapter):
 
     def _attach(self, traces, devices, now):
         """Follow each row's box: a closed box is a gap, a (re)opened one is
-        set up again - listener for cameras, the needed feature switched on."""
+        set up again - listener or frame tap for cameras, the needed feature
+        switched on."""
         wanted = {}
+        wanted_taps = {}
         for trace in traces:
             adapter = devices.get(trace.device_id)
             unit = None if adapter is None else unit_of(adapter, trace.quantity)
@@ -464,7 +527,20 @@ class AnalysisAdapter(DeviceAdapter):
                 if is_camera(adapter):
                     self._switch_on(adapter, CAMERA_QUANTITIES[trace.quantity][2], trace)
             if is_camera(adapter):
-                wanted[trace.device_id] = adapter
+                if CAMERA_QUANTITIES[trace.quantity][2] == 'frame':
+                    wanted_taps[trace.device_id] = adapter
+                else:
+                    wanted[trace.device_id] = adapter
+        for device_id in list(self._frame_taps):
+            tap = self._frame_taps[device_id]
+            if wanted_taps.get(device_id) is not tap.adapter:
+                tap.adapter.remove_frame_tap(tap)
+                del self._frame_taps[device_id]
+        for device_id, adapter in wanted_taps.items():
+            if device_id not in self._frame_taps:
+                tap = FrameTap(adapter)
+                adapter.add_frame_tap(tap)
+                self._frame_taps[device_id] = tap
         for device_id in list(self._camera_listeners):
             adapter, listener = self._camera_listeners[device_id]
             if wanted.get(device_id) is not adapter:
@@ -481,15 +557,14 @@ class AnalysisAdapter(DeviceAdapter):
                 adapter.command('fit_on', {})
             elif feature == 'com' and not adapter.com_describe().get('com'):
                 adapter.command('com_on', {})
-            elif feature == 'levels' and not adapter.levels_describe().get('levels'):
-                adapter.command('levels_on', {})
         except Exception as error:
             trace.note = f'could not switch the {feature} on: {error}'
 
     def _drain_cameras(self, traces, now):
         by_device = {}
         for trace in traces:
-            if trace.quantity in CAMERA_QUANTITIES and trace.adapter is not None:
+            if (trace.quantity in CAMERA_QUANTITIES and trace.adapter is not None
+                    and CAMERA_QUANTITIES[trace.quantity][2] != 'frame'):
                 by_device.setdefault(trace.device_id, []).append(trace)
         for device_id, (adapter, listener) in self._camera_listeners.items():
             events = []
@@ -504,23 +579,35 @@ class AnalysisAdapter(DeviceAdapter):
             pixel_um = float(getattr(adapter, 'PIXEL_SIZE_MM', 0.001)) * 1000.0
             for event in events:
                 for trace in rows:
-                    if trace.quantity in LEVELS_INDEX and event.get('type') == 'levels':
-                        self._add_levels(trace, event, now)
-                        continue
                     value = camera_value(trace.quantity, event, pixel_um)
                     if value is not ...:
                         trace.add(now, value)
 
-    @staticmethod
-    def _add_levels(trace, event, now):
-        """A levels event carries the camera's whole window: add what is new."""
-        index = LEVELS_INDEX[trace.quantity]
-        last = trace.points[-1][0] if trace.points else -math.inf
-        for point in event.get('points') or []:
-            t = now + point[0]
-            if t > last + 1e-3:
-                trace.add(t, point[index])
-                last = t
+    def _sample_frames(self, traces):
+        """Measure each tapped camera's newest frame, once for all its rows,
+        at most every FRAME_SAMPLE_S. A paused camera adds nothing (no new
+        frame); a change of frame size (an ROI) is a gap, since the numbers
+        are now about different pixels."""
+        by_device = {}
+        for trace in traces:
+            if (trace.adapter is not None and trace.quantity in CAMERA_QUANTITIES
+                    and CAMERA_QUANTITIES[trace.quantity][2] == 'frame'):
+                by_device.setdefault(trace.device_id, []).append(trace)
+        for device_id, tap in self._frame_taps.items():
+            frame, t, seq = tap.frame, tap.time, tap.seq
+            if frame is None or seq == tap.measured_seq:
+                continue
+            if t - tap.measured_time < 0.9 * FRAME_SAMPLE_S:
+                continue
+            tap.measured_seq, tap.measured_time = seq, t
+            rows = by_device.get(device_id, [])
+            if tap.shape is not None and frame.shape != tap.shape:
+                for trace in rows:
+                    trace.add(t - 1e-3, None)
+            tap.shape = frame.shape
+            values = frame_values(frame)
+            for trace in rows:
+                trace.add(t, values.get(trace.quantity))
 
     @staticmethod
     def _read_scope(trace, adapter, window_s):

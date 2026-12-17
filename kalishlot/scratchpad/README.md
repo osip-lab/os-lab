@@ -51,7 +51,7 @@ fits.mean('w_x', max_age_s=3)  # (mean, std, n)
 - `Observer.subscribe(device_id, on_event, types=None)` — calls
   `on_event(device_id, event)` from a background thread for each JSON event
   (the same events the box gets: `fit`, `setting_applied`, `scope_data`,
-  `levels`, ...). It reconnects by itself when the device is closed, lent to
+  `com`, ...). It reconnects by itself when the device is closed, lent to
   a script, or kalishlot restarts.
 - `CameraFits` — keeps a camera box's latest Gaussian-fit results. **The fit
   must be switched on in the box.** Widths are 1/e² intensity radii in mm.

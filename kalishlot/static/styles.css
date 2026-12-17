@@ -515,11 +515,6 @@ select.clipped { border-color: var(--alert); color: var(--alert); }
   overflow: hidden;
 }
 .cam-brightness { min-width: 3.5em; }
-.cam-levels-chart {
-  background: var(--well);
-  border-radius: 6px;
-  overflow: hidden;
-}
 
 /* the marker list beside the image, shown from the first marker on */
 .cam-markers {

@@ -1,6 +1,6 @@
 """Hardware-free tests of the analysis box (adapters/analysis.py).
 
-A fake camera (fit / CoM / levels events), a fake scope (a sine in a ring) and
+A fake camera (fit / CoM events, frames through a frame tap), a fake scope (a sine in a ring) and
 a fake motion box, all in one fake registry.
 
     python test_analysis.py
@@ -26,22 +26,32 @@ class FakeCamera(DeviceAdapter):
 
     def __init__(self, address):
         super().__init__(address)
-        self.fitting = self.com = self.levels = False
+        self.fitting = self.com = False
+        self.commands = []
+        self._frame_taps = ()
 
     def fit_command(self, *a): pass
     def com_command(self, *a): pass
-    def levels_command(self, *a): pass
     def fit_describe(self): return {'fitting': self.fitting}
     def com_describe(self): return {'com': self.com}
-    def levels_describe(self): return {'levels': self.levels}
+
+    # the same frame-tap contract as CameraAdapterBase
+    def add_frame_tap(self, callback):
+        self._frame_taps = self._frame_taps + (callback,)
+
+    def remove_frame_tap(self, callback):
+        self._frame_taps = tuple(t for t in self._frame_taps if t != callback)
+
+    def frame(self, frame):
+        for tap in self._frame_taps:
+            tap(frame)
 
     def command(self, name, args):
+        self.commands.append(name)
         if name == 'fit_on':
             self.fitting = True
         elif name == 'com_on':
             self.com = True
-        elif name == 'levels_on':
-            self.levels = True
         return {'ok': True}
 
     def fit(self, w_major, w_minor):
@@ -178,6 +188,46 @@ def test_camera_rows():
     print('camera rows ok')
 
 
+def test_frame_rows():
+    """Intensity is measured here from the frames: no camera feature switched on."""
+    camera = FakeCamera('1')
+    devices = {'dummy_camera:1': camera}
+    box = make(devices)
+    box.command('set_setup', {'setup': {'rows': [
+        {'id': 'p', 'device_id': 'dummy_camera:1', 'quantity': 'levels.p99'},
+        {'id': 'm', 'device_id': 'dummy_camera:1', 'quantity': 'levels.median'},
+        {'id': 'x', 'device_id': 'dummy_camera:1', 'quantity': 'levels.max'}], 'window_s': 30}})
+    box.open()
+    try:
+        wait_for(lambda: len(camera._frame_taps) == 1, 'one tap for the three rows')
+        frame = np.full((100, 100), 100, dtype=np.uint16)
+        frame[:5, :5] = 2000          # 25 bright pixels of 10000: above the 99th percentile
+        frame[0, 0] = 4095
+        camera.frame(frame)
+        wait_for(lambda: rows_of(box)['x']['last'] is not None, 'a measured frame')
+        rows = rows_of(box)
+        assert rows['m']['last'] == 100.0 and rows['x']['last'] == 4095.0, rows
+        assert rows['p']['last'] == 100.0, rows['p']         # 0.25% bright: the 99% is background
+        assert rows['p']['unit'] == 'counts'
+        assert not camera.commands, f'nothing switched on in the camera box: {camera.commands}'
+        assert not camera._listeners, 'no listener needed for frame quantities'
+        # no new frame, no new point (a paused camera)
+        n = len(rows_of(box)['x']['v'])
+        time.sleep(0.4)
+        assert len(rows_of(box)['x']['v']) == n
+        # a new frame size (an ROI) is a gap, then the line goes on
+        time.sleep(0.15)
+        camera.frame(np.full((50, 50), 300, dtype=np.uint16))
+        wait_for(lambda: rows_of(box)['m']['last'] == 300.0, 'the cropped frame measured')
+        assert rows_of(box)['m']['v'][-2] is None, rows_of(box)['m']['v']
+        # the row removed: the tap goes too
+        box.command('set_setup', {'setup': {'rows': [], 'window_s': 30}})
+        wait_for(lambda: not camera._frame_taps, 'the tap removed')
+    finally:
+        box.close()
+    print('frame rows ok')
+
+
 def test_scope_and_axis_rows():
     devices = {'picoscope:S1': FakeScopeAdapter('S1'), 'motion_axes:m': FakeMotion('m')}
     box = make(devices)
@@ -255,6 +305,7 @@ def main():
     test_catalog()
     test_setup_keeps_history()
     test_camera_rows()
+    test_frame_rows()
     test_scope_and_axis_rows()
     print('all analysis tests passed')
 

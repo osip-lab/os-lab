@@ -3,9 +3,9 @@
 The frontend camera box (static/boxes/camera.js) is shared by ALL cameras —
 Basler, Ximea, synthetic, whatever comes next — and only speaks the generic
 vocabulary implemented here: commands play / pause / snap / set_setting plus
-the Gaussian-fit, centre-of-mass, ROI, intensity-monitor and marker commands,
+the Gaussian-fit, centre-of-mass, ROI and marker commands,
 events status / setting_applied / fit_status / fit / guess / com_status / com /
-roi / levels / markers / error,
+roi / markers / error,
 and a describe() with a settings schema.
 
 Adding a camera brand therefore means:
@@ -31,6 +31,15 @@ not of the whole sensor. describe() carries the ROI's position on the sensor
 ('roi') and the uncropped size ('sensor_full') for the readouts that want
 absolute coordinates.
 
+Frame taps
+----------
+add_frame_tap(callback) / remove_frame_tap(callback): callback(frame) runs in
+the frame-producing thread for EVERY frame (after the ROI crop, before the
+display trigger), for in-process consumers that compute their own numbers
+from the image — the analysis box's intensity, for one — without the camera
+box having a feature for them. A tap must be quick (keep a reference, and do
+the work in your own thread): it is on the camera's frame path.
+
 On-demand recording
 -------------------
 start_recording() / stop_recording() keep every streamed frame, with its
@@ -49,13 +58,12 @@ import numpy as np
 from .base import DeviceAdapter
 from .camera_com import CameraComMixin
 from .camera_fit import CameraFitMixin
-from .camera_levels import CameraLevelsMixin
 from .camera_markers import CameraMarkersMixin
 
 CAMERA_COMMANDS = ['play', 'pause', 'snap', 'set_setting',
                    'fit_on', 'fit_off', 'set_guess', 'clear_guess',
                    'set_fit_threshold', 'set_roi', 'clear_roi',
-                   'levels_on', 'levels_off', 'set_markers',
+                   'set_markers',
                    'save_markers', 'load_markers',
                    'com_on', 'com_off', 'set_com_cut', 'com_samples']
 
@@ -77,8 +85,8 @@ class Recording:
     def stack(self):
         return np.stack(self.frames) if self.frames else np.empty((0, 0, 0))
 
-class CameraAdapterBase(CameraFitMixin, CameraComMixin, CameraLevelsMixin,
-                        CameraMarkersMixin, DeviceAdapter):
+class CameraAdapterBase(CameraFitMixin, CameraComMixin, CameraMarkersMixin,
+                        DeviceAdapter):
     """Shared camera behavior; subclasses provide only the hardware hooks.
 
     Hooks to implement (besides type_name / display_name / list_available):
@@ -122,7 +130,6 @@ class CameraAdapterBase(CameraFitMixin, CameraComMixin, CameraLevelsMixin,
         super().__init__(address)
         self._init_fit()
         self._init_com()
-        self._init_levels()
         self._init_markers()
         self._playing = True
         # the next frame is a requested single frame: shown even when it is
@@ -133,6 +140,8 @@ class CameraAdapterBase(CameraFitMixin, CameraComMixin, CameraLevelsMixin,
         self._recording = None          # a Recording while recording
         self._record_limits = (RECORD_MAX_S, RECORD_MAX_BYTES)
         self._record_lock = threading.Lock()
+        # replaced, never mutated, so the frame thread iterates without a lock
+        self._frame_taps = ()
 
     # ------------------------------------------------------ hardware hooks
     def _open(self):
@@ -207,15 +216,27 @@ class CameraAdapterBase(CameraFitMixin, CameraComMixin, CameraLevelsMixin,
                               x // step:(x + width) // step]
         if self._recording is not None:
             self._record_frame(frame)
-        # the intensity chart measures every frame - it watches the light
-        # itself, blinks included; the trigger only decides what is shown
-        self._store_levels_frame(frame)
+        # taps see every frame - they watch the light itself, blinks
+        # included; the trigger only decides what is shown and fitted
+        for tap in self._frame_taps:
+            try:
+                tap(frame)
+            except Exception:
+                pass   # a consumer's bug must not stop the stream
         force, self._snap_requested = self._snap_requested, False
         if not self._passes_trigger(frame, force=force):
             return   # below the trigger: the view holds the last bright frame
         self._store_display_frame(display)
         self._store_fit_frame(frame)
         self._store_com_frame(frame, roi)
+
+    # ----------------------------------------------------------- frame taps
+    def add_frame_tap(self, callback):
+        """callback(frame) for every frame from now on (see the module doc)."""
+        self._frame_taps = self._frame_taps + (callback,)
+
+    def remove_frame_tap(self, callback):
+        self._frame_taps = tuple(t for t in self._frame_taps if t != callback)
 
     # ------------------------------------------------------------ recording
     def start_recording(self, max_s=RECORD_MAX_S, max_bytes=RECORD_MAX_BYTES):
@@ -322,9 +343,6 @@ class CameraAdapterBase(CameraFitMixin, CameraComMixin, CameraLevelsMixin,
         """
         previous = self._roi
         self._roi = roi
-        # the intensity monitor is now measuring a different set of pixels,
-        # and a step in its trace should only ever mean the light changed
-        self._clear_levels()
         shift_x = (previous['x'] if previous else 0) - (roi['x'] if roi else 0)
         shift_y = (previous['y'] if previous else 0) - (roi['y'] if roi else 0)
         if self._fit_guess is not None:
@@ -401,15 +419,12 @@ class CameraAdapterBase(CameraFitMixin, CameraComMixin, CameraLevelsMixin,
                 'settings': self._settings_schema(),
                 **self.fit_describe(),
                 **self.com_describe(),
-                **self.levels_describe(),
                 **self.markers_describe()}
 
     def command(self, name, args):
         result = self.fit_command(name, args)
         if result is None:
             result = self.com_command(name, args)
-        if result is None:
-            result = self.levels_command(name, args)
         if result is None:
             result = self.markers_command(name, args)
         if result is not None:

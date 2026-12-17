@@ -17,14 +17,9 @@
 // Whether the crop happens in the camera or in the server is the adapter's
 // business; nothing here depends on which.
 //
-// The 'intensity' checkbox puts a strip chart beside the image: the 99th
-// percentile pixel value over the last 30 s, against a fixed 0..full-scale
-// axis, for watching the light while a knob on the bench is turned, with a
-// dashed line at its mean over the last 10 s — the steadier number to read
-// off while turning. The server also sends the median and the maximum of
-// every frame — see LEVELS_SERIES to put either back on the chart (each
-// drawn series gets its own mean line). It measures and remembers that
-// window; nothing is kept beyond it and nothing is saved.
+// The frame intensity (median / 99% / max pixel value) is not drawn here: the
+// analysis box (boxes/analysis.js) plots it, against time, straight from the
+// camera's frames, with nothing to switch on in this box.
 //
 // The 'CoM' checkbox turns on the server's centre of mass (camera_com.py): a
 // fast position readout (pink cross, dashed 2σ ellipse of its moments) for
@@ -59,21 +54,6 @@ const ROI_HANDLE_PX = 9;   // hit radius for the rectangle's handles, css px
 const ROI_MIN_PX = 16;     // matches CameraAdapterBase.MIN_ROI_PX
 let roiGroupCount = 0;
 
-const LEVELS_MIN_W = 240;  // width the image gives up for the strip chart
-const LEVELS_AVERAGE_S = 10;  // span of the dashed mean line on that chart
-// Which of the server's numbers to draw — median = the background, p99 = the
-// beam, max = saturation. It sends all three every time —
-// point = [seconds ago, median, p99, max] — so a line commented out here is
-// the only thing standing between it and the chart: uncomment it to get the
-// series back, no server change and no reconnect needed. `index` is its slot
-// in that point, named rather than positional so commenting one out does not
-// silently shift the others onto the wrong data.
-const LEVELS_SERIES = [
-  // { label: 'median', stroke: 'rgb(110, 170, 240)', index: 1 },
-  { label: 'p99', stroke: 'rgb(255, 190, 60)', index: 2 },
-  // { label: 'max', stroke: 'rgb(232, 96, 96)', index: 3 },
-];
-
 export function createCameraBox(device, container, sendCommand) {
   // fit coordinates are pixels of the frame the camera currently delivers —
   // the whole sensor, or the ROI once one is applied. The video stream may be
@@ -107,11 +87,6 @@ export function createCameraBox(device, container, sendCommand) {
       <span class="subgroup">
         <label class="field" title="1 mm grid, centered on the image">
           <input type="checkbox" class="cam-grid" data-key="G"> grid</label>
-      </span>
-      <span class="subgroup">
-        <label class="field"
-               title="strip chart beside the image: the 99th percentile pixel value over the last 30 s, on a fixed 0 to full-scale axis, with a dashed line at its 10 s mean — watch it while you change something on the bench">
-          <input type="checkbox" class="cam-levels" data-key="I"> intensity</label>
       </span>
       <span class="subgroup">
         <label class="field"
@@ -365,13 +340,6 @@ export function createCameraBox(device, container, sendCommand) {
   const videoCanvas = makeCanvas('#0e1015');
   const overlay = makeCanvas(null);            // ellipses + circles, on top
   overlay.style.touchAction = 'none';
-  // the intensity strip chart lives to the right of the column strip; it is
-  // a uPlot, so it gets a div rather than a canvas of ours
-  const levelsDiv = document.createElement('div');
-  levelsDiv.className = 'cam-levels-chart';
-  levelsDiv.style.position = 'absolute';
-  levelsDiv.hidden = true;
-  view.appendChild(levelsDiv);
   // the marker list, shown from the first marker on (see "markers" below)
   const markerPanel = document.createElement('div');
   markerPanel.className = 'cam-markers';
@@ -391,12 +359,8 @@ export function createCameraBox(device, container, sendCommand) {
   }
 
   function layout() {
-    // the strip chart is given a minimum width out of the image's share, and
-    // then whatever else is left over — so widening the box grows the chart
-    const showChart = levelsCheck.checked;
     const showMarkers = markerListShown();
-    const reserved = (showChart ? LEVELS_MIN_W + GAP : 0)
-      + (showMarkers ? MARKERS_W + GAP : 0);
+    const reserved = showMarkers ? MARKERS_W + GAP : 0;
     const scale = Math.max(Math.min(
       (view.clientWidth - STRIP - GAP - reserved) / sensorW,
       (view.clientHeight - STRIP - GAP) / sensorH), 0.01);
@@ -409,21 +373,12 @@ export function createCameraBox(device, container, sendCommand) {
     hCanvas.width = w; hCanvas.height = STRIP;
     vCanvas.width = STRIP; vCanvas.height = h;
     overlay.width = w; overlay.height = h;
-    levelsDiv.hidden = !showChart;
     markerPanel.hidden = !showMarkers;
-    let x = w + GAP + STRIP + GAP;
     if (showMarkers) {
-      // MARKERS_W is a minimum: with no chart beside it the list runs to the
-      // box's edge, so long labels are not clipped
-      const listWidth = showChart ? MARKERS_W
-        : Math.max(view.clientWidth - x, MARKERS_W);
-      place(markerPanel, x, STRIP + GAP, listWidth, h);
-      x += listWidth + GAP;
-    }
-    if (showChart) {
-      const chartWidth = Math.max(view.clientWidth - x, LEVELS_MIN_W);
-      place(levelsDiv, x, STRIP + GAP, chartWidth, h);
-      sizeLevelsChart(chartWidth, h);
+      // MARKERS_W is a minimum: the list runs to the box's edge, so long
+      // labels are not clipped
+      const x = w + GAP + STRIP + GAP;
+      place(markerPanel, x, STRIP + GAP, Math.max(view.clientWidth - x, MARKERS_W), h);
     }
     redrawOverlay();
     drawStrips();
@@ -783,136 +738,6 @@ export function createCameraBox(device, container, sendCommand) {
   // sent to the server, not shared across viewers.
   const gridCheck = container.querySelector('.cam-grid');
   gridCheck.onchange = () => redrawOverlay();
-
-  // ------------------------------------------------- intensity strip chart
-  // Median / 99th percentile / maximum pixel value over the last 30 s, for
-  // watching the light while something on the bench is changed. The server
-  // measures and keeps the window (it costs CPU there, so like the fit it is
-  // shared by every viewer rather than switched on per browser), and sends
-  // the whole window each time — this side only draws what it is given.
-  const levelsCheck = container.querySelector('.cam-levels');
-  const levelsWindowS = device.levels_window_s ?? 30;
-  let levelsChart = null;
-  let levelsPoints = null;   // newest window received, kept across re-layouts
-
-  function ensureLevelsChart() {
-    if (levelsChart) return levelsChart;
-    const axisStyle = {
-      stroke: '#9aa1b5',
-      font: '11px Consolas, monospace',
-      grid: { stroke: '#252a38' },
-      ticks: { stroke: '#2e3342' },
-    };
-    levelsChart = new uPlot({
-      width: LEVELS_MIN_W,
-      height: 160,
-      // Both axes are pinned. x, so a trace does not stretch sideways while
-      // the first 30 s are still filling up; y to the sensor's full range,
-      // so a height on this chart means the same thing from one session to
-      // the next and saturation is always the top of the box rather than
-      // wherever the last few seconds happened to reach.
-      scales: {
-        x: { time: false, range: [-levelsWindowS, 0] },
-        y: { range: [0, levelsMax] },
-      },
-      series: [
-        { label: 't (s)' },
-        ...LEVELS_SERIES.map((series) => ({
-          label: series.label,
-          stroke: series.stroke,
-          width: 1,
-          points: { show: false },
-          value: (u, v) => (v == null ? '-' : v.toFixed(1)),
-        })),
-      ],
-      axes: [axisStyle, { ...axisStyle, label: 'counts' }],
-      cursor: { drag: { x: false, y: false } },
-      hooks: { draw: [drawLevelsAverages] },
-      // one empty column per series, so this follows LEVELS_SERIES too
-    }, [[0], ...LEVELS_SERIES.map(() => [null])], levelsDiv);
-    return levelsChart;
-  }
-
-  // Mean of the last LEVELS_AVERAGE_S of one series, or null when the window
-  // holds nothing that recent. Averaged over what is actually there, so the
-  // line is honest in the first seconds after the monitor is switched on.
-  function levelsAverage(index) {
-    let sum = 0;
-    let count = 0;
-    for (const point of levelsPoints ?? []) {
-      if (point[0] >= -LEVELS_AVERAGE_S) {
-        sum += point[index];
-        count += 1;
-      }
-    }
-    return count ? sum / count : null;
-  }
-
-  // One dashed line per drawn series, in that series' color, at its recent
-  // mean — the number to read off while a knob is being turned, steadier
-  // than the trace itself. Drawn in a uPlot hook so it survives every
-  // redraw, in canvas pixels like everything else in there.
-  function drawLevelsAverages(chart) {
-    // a hook draws in canvas pixels, where uPlot's own 1px lines and 11px
-    // fonts have already been multiplied by the device ratio — match it, or
-    // this comes out hairline on a HiDPI screen
-    const ratio = uPlot.pxRatio || window.devicePixelRatio || 1;
-    const ctx = chart.ctx;
-    ctx.save();
-    ctx.lineWidth = ratio;
-    ctx.font = `${11 * ratio}px Consolas, monospace`;
-    ctx.textBaseline = 'bottom';
-    const left = chart.bbox.left;
-    const right = left + chart.bbox.width;
-    LEVELS_SERIES.forEach((series, i) => {
-      if (!chart.series[i + 1].show) return;
-      const mean = levelsAverage(series.index);
-      if (mean === null) return;
-      const y = Math.round(chart.valToPos(mean, 'y', true)) + 0.5;
-      ctx.strokeStyle = series.stroke;
-      ctx.fillStyle = series.stroke;
-      ctx.setLineDash([6 * ratio, 4 * ratio]);
-      ctx.beginPath();
-      ctx.moveTo(left, y);
-      ctx.lineTo(right, y);
-      ctx.stroke();
-      ctx.setLineDash([]);
-      ctx.fillText(mean.toFixed(1), left + 4 * ratio, y - 2 * ratio);
-    });
-    ctx.restore();
-  }
-
-  function sizeLevelsChart(width, height) {
-    if (!levelsChart) return;
-    const legend = levelsDiv.querySelector('.u-legend');
-    levelsChart.setSize({
-      width: Math.max(width, 120),
-      height: Math.max(height - (legend ? legend.offsetHeight : 30) - 4, 60),
-    });
-  }
-
-  function drawLevels() {
-    if (!levelsCheck.checked || !levelsPoints) return;
-    const chart = ensureLevelsChart();
-    chart.setData([levelsPoints.map((point) => point[0]),
-                   ...LEVELS_SERIES.map((series) =>
-                     levelsPoints.map((point) => point[series.index]))]);
-  }
-
-  function showLevelsEnabled(enabled) {
-    levelsCheck.checked = enabled;
-    if (!enabled) levelsPoints = null;
-    else ensureLevelsChart();   // before layout(), which sizes it
-    layout();                   // the image gives up / takes back the width
-    drawLevels();
-  }
-
-  levelsCheck.onchange = () => {
-    showLevelsEnabled(levelsCheck.checked);
-    sendCommand(device.device_id,
-                levelsCheck.checked ? 'levels_on' : 'levels_off')
-      .catch((e) => { status.textContent = e.message; });
-  };
 
   // The crop changed: the image is a different frame now, so everything drawn
   // in the old frame's pixels is stale. The guess is the exception — the
@@ -1676,11 +1501,6 @@ export function createCameraBox(device, container, sendCommand) {
         updateInfo();
       } else if (event.type === 'markers') {
         showMarkers(event.markers);
-      } else if (event.type === 'levels_status') {
-        showLevelsEnabled(event.enabled);
-      } else if (event.type === 'levels') {
-        levelsPoints = event.points ?? [];
-        drawLevels();
       } else if (event.type === 'roi') {
         applyRoiState(event.roi, event.sensor_shape, event.sensor_full);
         status.textContent = event.roi
@@ -1716,8 +1536,6 @@ export function createCameraBox(device, container, sendCommand) {
       showThreshold(describe.fit_threshold ?? 0);
       showComState(describe.com ?? false, describe.com_cut ?? 0.2);
       showMarkers(describe.markers ?? []);
-      levelsPoints = describe.levels_points ?? null;
-      showLevelsEnabled(describe.levels ?? false);
       for (const setting of describe.settings ?? []) {
         showAppliedSetting(setting.name, setting.value);
       }
@@ -1727,14 +1545,11 @@ export function createCameraBox(device, container, sendCommand) {
   });
 
   showRoiState();
-  levelsPoints = device.levels_points ?? null;
-  showLevelsEnabled(device.levels ?? false);
   updateInfo();
 
   return function cleanup() {
     stream.close();
     closeMarkerDialog();
     resizeObserver.disconnect();
-    if (levelsChart) levelsChart.destroy();
   };
 }
