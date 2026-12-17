@@ -23,6 +23,12 @@ Commands (args):
     stop     {on_abort}      end after the current measurement; then 'best' (default),
                              'start' or 'stay'
     answer   {choice}        answer the pending question: 'continue', 'without' or 'stop'
+    return_to_start {}       move the last run's controls back to where they were before
+                             it started (refused while running; state 'returning')
+Before a run starts, its controls' positions are kept ('before_run', with the box's
+settings, so they survive a restart), for return_to_start: "I prefer how it was".
+Open-loop axes (Picomotors) go back to the same COUNT, which is not exactly the same
+place: their steps differ by direction, so expect to be close, not identical.
 Questions: when a tracked axis seems stuck at the end of its travel (or stopped
 responding), the loop checks it alone and then asks (alignment/loop.py, "Stuck
 axes"). The box shows the question as a banner, state 'asking'; the run holds,
@@ -91,6 +97,7 @@ class AlignerAdapter(DeviceAdapter):
         self.state = 'idle'                 # idle | running | paused | asking | stopping
         self.runs_dir = RUNS_DIR            # evaluation logs (tests point it elsewhere)
         self.jacobian = None                # the last tracking run's final matrix (loop summary)
+        self.before_run = None              # {'time', 'positions': {axis: position}} of the last start
         self.history = []
         self.result = None
         self._lock = threading.Lock()
@@ -141,9 +148,12 @@ class AlignerAdapter(DeviceAdapter):
             self._worker.join(timeout=30)
 
     def settings_snapshot(self):
-        return {'setup': self.setup, 'jacobian': self.jacobian}
+        return {'setup': self.setup, 'jacobian': self.jacobian, 'before_run': self.before_run}
 
     def restore_settings(self, snapshot):
+        before = (snapshot or {}).get('before_run')
+        if isinstance(before, dict) and isinstance(before.get('positions'), dict):
+            self.before_run = before
         jac = (snapshot or {}).get('jacobian')
         if isinstance(jac, dict) and {'metrics', 'axes', 'J'} <= set(jac):
             self.jacobian = jac
@@ -192,7 +202,8 @@ class AlignerAdapter(DeviceAdapter):
     def describe(self):
         return {'type': self.type_name, 'label': self.display_name,
                 'commands': ['set_setup', 'refresh', 'dry_run', 'start', 'pause', 'resume', 'stop',
-                             'answer'],
+                             'answer', 'return_to_start'],
+                'before_run': self.before_run,
                 'setup': self.setup, 'state': self.state, 'catalog': self.catalog(),
                 'question': self.question,
                 'history': self.history[-HISTORY_KEPT:], 'result': self.result,
@@ -290,6 +301,8 @@ class AlignerAdapter(DeviceAdapter):
                           'fields': dict(DEFAULT_FIELDS, **(setup.get('fields') or {}))}
             self.emit({'type': 'setup', 'setup': self.setup})
             return {'ok': True}
+        if name == 'return_to_start':
+            return self._return_to_start()
         if name == 'dry_run':
             if self.state != 'idle':
                 raise ValueError('a run is in progress')
@@ -340,6 +353,62 @@ class AlignerAdapter(DeviceAdapter):
             return {'ok': True}
         raise ValueError(f'unknown command {name!r}')
 
+    # ------------------------------------------------------ return to start
+    def _return_to_start(self):
+        with self._lock:
+            if self.state != 'idle':
+                raise ValueError('a run is in progress')
+            if not self.before_run or not self.before_run.get('positions'):
+                raise ValueError('no run has started yet: nothing to return to')
+            targets = self.before_run['positions']
+            index = self._axis_index()
+            missing = [n for n in targets if n not in index]
+            if missing:
+                raise ValueError(f'not open in any motion-axes box: {missing}')
+            stopped = [n for n in targets if index[n][1].axes[n].estopped]
+            if stopped:
+                raise ValueError(f'E-stopped: {", ".join(stopped)} (reset in the motion box first)')
+            boxes = {index[n][0]: index[n][1] for n in targets}
+            claimed = []
+            try:
+                for box in boxes.values():
+                    box.claim(WHO)
+                    claimed.append(box)
+            except Exception:
+                for box in claimed:
+                    box.release(WHO)
+                raise
+            self._set_state('returning')
+            self._worker = threading.Thread(target=self._return_run, daemon=True,
+                                            args=(dict(targets), index, list(boxes.values())),
+                                            name='aligner return')
+            self._worker.start()
+        return {'ok': True}
+
+    def _return_run(self, targets, index, boxes):
+        def log(line):
+            self.emit({'type': 'log', 'line': line})
+        error = None
+        try:
+            log('returning to the positions before the last run')
+            for name, target in targets.items():
+                axis = index[name][1].axes[name]
+                here = axis.commanded
+                if here is not None and abs(here - target) < 1e-9:
+                    continue
+                axis.move_to(target, who=WHO)
+                for box in boxes:
+                    box.notify([name])
+                log(f'  {name}: {_num(here)} -> {_num(target)}')
+            log('back at the positions before the last run')
+        except Exception as e:               # E-stop, driver error
+            error = str(e)
+            self.emit({'type': 'error', 'message': f'return stopped: {error}'})
+        finally:
+            for box in boxes:
+                box.release(WHO)
+            self._set_state('idle')
+
     # ------------------------------------------------------------------ run
     def _ask(self, question):
         """AlignmentLoop's ask: show the question, hold until it is answered or the run
@@ -388,6 +457,9 @@ class AlignerAdapter(DeviceAdapter):
                 raise
             axes = {c['axis']: index[c['axis']][1].axes[c['axis']] for c in controls}
             steps = {c['axis']: float(c['step']) for c in controls if c.get('step')}
+            positions = {n: float(a.commanded) for n, a in axes.items() if a.commanded is not None}
+            self.before_run = {'time': time.time(), 'positions': positions}
+            self.emit({'type': 'before_run', 'before_run': self.before_run})
             self.history, self.result = [], None
             self._resume.set()
             self._set_state('running')

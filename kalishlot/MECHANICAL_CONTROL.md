@@ -924,7 +924,9 @@ The GUI for the loop: `adapters/aligner.py` + `static/boxes/aligner.js`, a virtu
   always works and ends the run at the next measurement. A run does not start with E-stopped controls
   (the loop would otherwise take every refused move for the edge of the range and carry on quietly).
 - Dry run (measure once, per-row miss, nothing moves), Start / Pause (before the next measurement) /
-  Resume / Stop (then return to best, to start, or stay). Fields: delay, samples, frames (s), max evaluations. Per
+  Resume / Stop (then return to best, to start, or stay). "↶ before last run" (2026-12-17) moves the last
+  run's controls back to where they were before it started (kept with the box's settings); open-loop
+  Picomotors come back to the same count, which is close to, not exactly, the same place. Fields: delay, samples, frames (s), max evaluations. Per
   evaluation the box shows the positions and per-row misses, a chart of the worst miss in units of
   tolerance, and the loop's log. Every run logs to `alignment/runs/<time>/evaluations.jsonl`. The setup
   persists with the box's settings.

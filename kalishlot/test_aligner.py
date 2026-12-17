@@ -367,6 +367,44 @@ def test_settings_persist():
     assert other.setup['fields']['on_abort'] == 'best'
 
 
+def test_return_to_before_the_run():
+    aligner, motion, devices, events = make_world()
+    try:
+        aligner.command('return_to_start', {})
+    except ValueError as e:
+        assert 'nothing to return to' in str(e)
+    else:
+        raise AssertionError('returned with no run behind')
+    for c in range(1, 5):                     # start somewhere other than 0
+        motion.axes[f'p{c}'].move_to(10.0 * c, who='test')
+    before = {f'p{c}': 10.0 * c for c in range(1, 5)}
+    s = setup_rows()
+    s['fields']['max_evaluations'] = 25
+    aligner.command('set_setup', {'setup': s})
+    aligner.command('start', {})
+    wait_idle(aligner)
+    assert aligner.describe()['before_run']['positions'] == before
+    after = {n: motion.axes[n].commanded for n in before}
+    assert after != before, 'the run moved nothing'
+    # kept with the settings, so it survives a restart
+    other = AlignerAdapter('main')
+    other.restore_settings(aligner.settings_snapshot())
+    assert other.before_run['positions'] == before
+    aligner.command('return_to_start', {})
+    wait_idle(aligner)
+    assert {n: motion.axes[n].commanded for n in before} == before
+    assert motion.owner is None, 'the motion box is released'
+    assert any(e.get('type') == 'status' and e.get('state') == 'returning'
+               for e in drain(events))
+
+
+def drain(queue):
+    out = []
+    while not queue.empty():
+        out.append(queue.get_nowait())
+    return out
+
+
 def main():
     tests = [(k, v) for k, v in globals().items() if k.startswith('test_') and callable(v)]
     for name, fn in tests:

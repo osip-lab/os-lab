@@ -27,6 +27,7 @@ export function createAlignerBox(device, container, sendCommand) {
           <option value="stay">stay</option>
         </select></label>
       <button class="al-dry" title="measure once and show each row's miss; nothing moves">Dry run</button>
+      <button class="al-back" title="move the controls back to where they were before the last run started">↶ before last run</button>
       <button class="al-refresh" title="re-read the open cameras, markers and motion boxes">↻</button>
       <span class="lamp al-state">idle</span>
     </div>
@@ -75,6 +76,7 @@ export function createAlignerBox(device, container, sendCommand) {
 
   let jacobian = device.jacobian ?? null;
   let question = device.question ?? null;
+  let beforeRun = device.before_run ?? null;
   const pushSetup = () => send('set_setup', { setup }).catch(() => {});
 
   function showJacobian() {
@@ -105,6 +107,18 @@ export function createAlignerBox(device, container, sendCommand) {
   $('.al-pause').onclick = () => send(state === 'paused' ? 'resume' : 'pause').catch(() => {});
   $('.al-stop').onclick = () => send('stop', { on_abort: $('.al-onabort').value }).catch(() => {});
   $('.al-onabort').onchange = () => { setup.fields.on_abort = $('.al-onabort').value; pushSetup(); };
+  $('.al-back').onclick = () => send('return_to_start').catch(() => {});
+  function showBeforeRun() {
+    const button = $('.al-back');
+    button.disabled = state !== 'idle' || !beforeRun;
+    const pos = Object.entries(beforeRun?.positions ?? {});
+    button.title = beforeRun
+      ? `move the controls back to where they were before the last run started `
+        + `(${new Date(beforeRun.time * 1000).toLocaleTimeString()}): `
+        + pos.map(([n, v]) => `${n} ${fmt(v, 6)}`).join(', ')
+        + '. Open-loop axes (Picomotors) come back to the same count, not exactly the same place.'
+      : 'no run has started yet';
+  }
   $('.al-dry').onclick = () => {
     status.textContent = 'measuring…';
     send('dry_run').then((r) => { lastRows = r.rows; showReport('dry run'); }).catch(() => {});
@@ -140,6 +154,7 @@ export function createAlignerBox(device, container, sendCommand) {
     container.querySelector('.al-levels').classList.toggle('is-disabled', !idle);
     for (const input of container.querySelectorAll('.al-f')) input.disabled = !idle;
     $('.al-reuse').disabled = !idle;
+    showBeforeRun();
   }
 
   // ------------------------------------------------------------- levels
@@ -414,12 +429,14 @@ export function createAlignerBox(device, container, sendCommand) {
       else if (event.type === 'dry_run') { lastRows = event.rows; showReport('dry run'); }
       else if (event.type === 'jacobian') { jacobian = event.jacobian; showJacobian(); }
       else if (event.type === 'question') { question = event.question; showQuestion(); }
+      else if (event.type === 'before_run') { beforeRun = event.before_run; showBeforeRun(); }
       else if (event.type === 'error') status.textContent = `error: ${event.message}`;
     },
     onReattach(describe) {
       setup = structuredClone(describe.setup); catalog = describe.catalog; state = describe.state;
       jacobian = describe.jacobian ?? null;
       question = describe.question ?? null;
+      beforeRun = describe.before_run ?? null;
       history = describe.history ?? []; lastRows = describe.result?.rows ?? lastRows;
       logLines.length = 0; history.forEach(logEvaluation); showAll();
     },
