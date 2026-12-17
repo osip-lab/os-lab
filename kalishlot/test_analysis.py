@@ -26,14 +26,14 @@ class FakeCamera(DeviceAdapter):
 
     def __init__(self, address):
         super().__init__(address)
-        self.fitting = self.com = False
         self.commands = []
+        self.holders = {'fit': set(), 'com': set()}
         self._frame_taps = ()
 
     def fit_command(self, *a): pass
     def com_command(self, *a): pass
-    def fit_describe(self): return {'fitting': self.fitting}
-    def com_describe(self): return {'com': self.com}
+    def require(self, feature, holder): self.holders[feature].add(holder)
+    def release(self, feature, holder): self.holders[feature].discard(holder)
 
     # the same frame-tap contract as CameraAdapterBase
     def add_frame_tap(self, callback):
@@ -48,10 +48,6 @@ class FakeCamera(DeviceAdapter):
 
     def command(self, name, args):
         self.commands.append(name)
-        if name == 'fit_on':
-            self.fitting = True
-        elif name == 'com_on':
-            self.com = True
         return {'ok': True}
 
     def fit(self, w_major, w_minor):
@@ -157,7 +153,7 @@ def test_camera_rows():
         {'id': 'b', 'device_id': 'dummy_camera:1', 'quantity': 'fit.ratio'}], 'window_s': 30}})
     box.open()
     try:
-        wait_for(lambda: camera.fitting, 'the fit to be switched on')
+        wait_for(lambda: camera.holders['fit'] == {box}, 'the fit to be required')
         wait_for(lambda: 'dummy_camera:1' in box._camera_listeners, 'the listener')
         camera.fit(200.0, 100.0)
         wait_for(lambda: rows_of(box)['a']['last'] is not None, 'a fit value')
@@ -177,7 +173,7 @@ def test_camera_rows():
         # reopened: a new adapter object is set up again
         camera2 = FakeCamera('1')
         devices['dummy_camera:1'] = camera2
-        wait_for(lambda: camera2.fitting, 'the fit on the reopened camera')
+        wait_for(lambda: camera2.holders['fit'] == {box}, 'the fit required on the reopened camera')
         wait_for(lambda: box._camera_listeners.get('dummy_camera:1', (None,))[0] is camera2, 'the new listener')
         camera2.fit(300.0, 150.0)
         wait_for(lambda: rows_of(box)['a']['last'] == 1500.0, 'values from the reopened camera')
@@ -185,6 +181,8 @@ def test_camera_rows():
     finally:
         box.close()
     assert not camera2._listeners, 'close removes the listener'
+    assert not camera2.holders['fit'], 'close releases the fit'
+    assert not camera.commands and not camera2.commands, 'nothing switched on in the camera box'
     print('camera rows ok')
 
 
@@ -226,6 +224,39 @@ def test_frame_rows():
     finally:
         box.close()
     print('frame rows ok')
+
+
+def test_on_demand_with_a_real_camera():
+    """The dummy camera computes fit and centre of mass for the analysis box
+    while its own checkboxes stay off, and stops when the rows go."""
+    from adapters.dummy_camera import DummyCameraAdapter
+    camera = DummyCameraAdapter('synthetic-0')
+    devices = {'dummy_camera:synthetic-0': camera}
+    camera.open()
+    box = make(devices)
+    try:
+        assert not camera.describe()['fit_running'] and not camera.describe()['com_running']
+        box.command('set_setup', {'setup': {'rows': [
+            {'id': 'w', 'device_id': 'dummy_camera:synthetic-0', 'quantity': 'fit.w_major'},
+            {'id': 'c', 'device_id': 'dummy_camera:synthetic-0', 'quantity': 'com.x'}],
+            'window_s': 30}})
+        box.open()
+        wait_for(lambda: rows_of(box)['w']['last'] is not None, 'a fit value', timeout=20)
+        wait_for(lambda: rows_of(box)['c']['last'] is not None, 'a centre of mass', timeout=20)
+        d = camera.describe()
+        assert d['fit_running'] and d['com_running'], d
+        assert d['fitting'] is False and d['com'] is False, 'the box checkboxes stay off'
+        # the box ticks and unticks its checkbox: the analysis keeps its fit
+        camera.command('fit_on', {})
+        camera.command('fit_off', {})
+        assert camera.describe()['fit_running']
+        box.command('set_setup', {'setup': {'rows': [], 'window_s': 30}})
+        wait_for(lambda: not camera.describe()['fit_running']
+                 and not camera.describe()['com_running'], 'fit and CoM to stop')
+    finally:
+        box.close()
+        camera.close()
+    print('on demand with a real camera ok')
 
 
 def test_scope_and_axis_rows():
@@ -306,6 +337,7 @@ def main():
     test_setup_keeps_history()
     test_camera_rows()
     test_frame_rows()
+    test_on_demand_with_a_real_camera()
     test_scope_and_axis_rows()
     print('all analysis tests passed')
 

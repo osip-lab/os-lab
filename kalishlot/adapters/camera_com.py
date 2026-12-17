@@ -41,6 +41,12 @@ results are kept with their frame times, for in-process consumers that need
 fresh positions after a move (com_samples); browsers get a 'com' event a few
 times a second. Scripts get the same results through the command com_samples
 {n, since, timeout} (alignment/com_measure.py uses it for the alignment loop).
+
+On demand (camera_demand.py): computed while the box shows it (com_on, the
+only thing 'com_status' and describe()['com'] report) or another consumer
+needs it. com_samples is itself a need: each call keeps the centre of mass
+computed for LEASE_S more, so a script or the aligner gets results without
+anything ticked in the box.
 """
 
 import collections
@@ -48,6 +54,8 @@ import threading
 import time
 
 import numpy as np
+
+from .camera_demand import Demand
 
 COM_DEFAULT_CUT = 0.2         # fraction of the peak height above background
 COM_MAX_RATE_HZ = 30.0
@@ -207,7 +215,7 @@ class CameraComMixin:
     """Needs LEVELS_MAX, emit() and _frame_meta() from the camera base."""
 
     def _init_com(self):
-        self._com_on = False
+        self._com_demand = Demand()
         self._com_cut = COM_DEFAULT_CUT
         self._com_loop = None
         self._com_history = collections.deque(maxlen=COM_HISTORY)
@@ -218,7 +226,10 @@ class CameraComMixin:
     def _store_com_frame(self, frame, roi):
         """Call from the frame-producing thread with each frame that passed
         the trigger (the same frames the fit sees), and the ROI it was cut to."""
-        if self._com_on and self._com_loop is not None:
+        if self._com_demand.active():
+            if self._com_loop is None:
+                self._com_loop = ComLoop(self._compute_com, self._on_com_result)
+                self._com_loop.start()
             meta = self._frame_meta()
             self._com_loop.submit((frame, roi, meta.get('host_time_s', time.time()),
                                    self._com_cut))
@@ -232,8 +243,8 @@ class CameraComMixin:
         return result
 
     def _on_com_result(self, result):
-        if not self._com_on:
-            return              # a frame submitted just before com_off
+        if not self._com_demand.active():
+            return              # a frame submitted just before the last need ended
         result.setdefault('frame_time_s', time.time())
         with self._com_cond:
             self._com_history.append(result)
@@ -245,7 +256,7 @@ class CameraComMixin:
                                          for k, v in result.items()}})
 
     def _stop_com(self):
-        self._com_on = False
+        self._com_demand.reset()
         if self._com_loop is not None:
             self._com_loop.stop()
             self._com_loop = None
@@ -254,9 +265,9 @@ class CameraComMixin:
     def com_samples(self, n=1, since=None, timeout=5.0):
         """The next `n` centre-of-mass results of frames taken after host time
         `since` (default: now), waiting up to `timeout` s. Invalid results are
-        included (check 'valid'). Raises TimeoutError with what arrived."""
-        if not self._com_on:
-            raise RuntimeError('the centre of mass is off on this camera')
+        included (check 'valid'). Raises TimeoutError with what arrived.
+        Keeps the centre of mass computed for LEASE_S from this call."""
+        self._com_demand.extend()
         since = time.time() if since is None else since
         deadline = time.monotonic() + timeout
         with self._com_cond:
@@ -265,29 +276,25 @@ class CameraComMixin:
                 if len(fresh) >= n:
                     return fresh[:n]
                 left = deadline - time.monotonic()
-                if left <= 0 or not self._com_on:
+                if left <= 0:
                     raise TimeoutError(f'{len(fresh)} of {n} centre-of-mass results in '
                                        f'{timeout:g} s')
                 self._com_cond.wait(left)
 
     # ------------------------------------------------------------- commands
     def com_describe(self):
-        return {'com': self._com_on, 'com_cut': self._com_cut}
+        return {'com': self._com_demand.display, 'com_running': self._com_demand.active(),
+                'com_cut': self._com_cut}
 
     def com_command(self, name, args):
         """Handle a centre-of-mass command; None if `name` is not one of them."""
         if name == 'com_on':
-            if self._com_loop is None:
-                self._com_loop = ComLoop(self._compute_com, self._on_com_result)
-            self._com_on = True
-            self._com_loop.start()
+            self._com_demand.display = True
             self.emit({'type': 'com_status', 'enabled': True, 'cut': self._com_cut})
             return {'ok': True}
         if name == 'com_off':
-            self._stop_com()
-            with self._com_cond:
-                self._com_history.clear()
-                self._com_cond.notify_all()
+            # only the box stops showing it; another consumer may still need it
+            self._com_demand.display = False
             self.emit({'type': 'com_status', 'enabled': False, 'cut': self._com_cut})
             return {'ok': True}
         if name == 'com_samples':
@@ -306,6 +313,6 @@ class CameraComMixin:
             if not 0.0 <= value < 1.0:
                 raise ValueError('the cut is a fraction of the peak height, 0 to <1')
             self._com_cut = value
-            self.emit({'type': 'com_status', 'enabled': self._com_on, 'cut': value})
+            self.emit({'type': 'com_status', 'enabled': self._com_demand.display, 'cut': value})
             return {'ok': True}
         return None

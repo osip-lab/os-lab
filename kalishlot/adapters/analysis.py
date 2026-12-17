@@ -17,10 +17,10 @@ Where the numbers come from (catalog() lists what the open boxes offer):
            the image is one entry in FRAME_QUANTITIES and one line in
            frame_values().
            Read from the camera's own events, through a listener (fit: widths,
-           ratio, centre, angle, amplitude; centre of mass): these are the
-           camera box's features, already computed in its own threads, and a
-           row turns them on as the aligner does for the centre of mass; the
-           camera box shows it.
+           ratio, centre, angle, amplitude; centre of mass): computed by the
+           camera in its own threads, on demand. A row requires the feature
+           (camera_demand.py) for as long as it exists; the camera box's
+           checkbox is untouched and only says whether the box draws it.
            Lengths are in um (the camera's PIXEL_SIZE_MM), so two cameras with
            different pixels compare directly. Fit and fit-centre coordinates
            are in the current frame (the ROI); centre of mass is in whole-sensor
@@ -143,7 +143,7 @@ class FrameTap:
 
 
 def is_camera(adapter):
-    return all(hasattr(adapter, a) for a in ('fit_command', 'com_command', 'add_frame_tap'))
+    return all(hasattr(adapter, a) for a in ('fit_command', 'com_command', 'add_frame_tap', 'require'))
 
 
 def is_scope(adapter):
@@ -187,8 +187,6 @@ def camera_value(quantity, event, pixel_um):
     kind = event.get('type')
     feature = quantity.split('.')[0]
     if feature == 'fit':
-        if kind == 'fit_status' and not event.get('enabled'):
-            return None
         if kind != 'fit':
             return ...
         if not event.get('success'):
@@ -206,8 +204,6 @@ def camera_value(quantity, event, pixel_um):
             return p.get('amplitude')
         return None
     if feature == 'com':
-        if kind == 'com_status' and not event.get('enabled'):
-            return None
         if kind != 'com':
             return ...
         if not event.get('valid'):
@@ -302,6 +298,7 @@ class AnalysisAdapter(DeviceAdapter):
         self._lock = threading.Lock()
         self._camera_listeners = {}         # camera device_id -> (adapter, queue)
         self._frame_taps = {}               # camera device_id -> FrameTap
+        self._holds = {}                    # (camera device_id, 'fit'/'com') -> adapter
         self._running = threading.Event()
         self._thread = None
         self._catalog_key = None
@@ -326,6 +323,9 @@ class AnalysisAdapter(DeviceAdapter):
         for tap in self._frame_taps.values():
             tap.adapter.remove_frame_tap(tap)
         self._frame_taps.clear()
+        for (_, feature), adapter in self._holds.items():
+            adapter.release(feature, self)
+        self._holds.clear()
 
     def settings_snapshot(self):
         return {'setup': self.setup}
@@ -506,10 +506,11 @@ class AnalysisAdapter(DeviceAdapter):
 
     def _attach(self, traces, devices, now):
         """Follow each row's box: a closed box is a gap, a (re)opened one is
-        set up again - listener or frame tap for cameras, the needed feature
-        switched on."""
+        set up again - listener or frame tap for cameras, and the camera told
+        this box needs the feature (fit / centre of mass) the row reads."""
         wanted = {}
         wanted_taps = {}
+        wanted_holds = {}
         for trace in traces:
             adapter = devices.get(trace.device_id)
             unit = None if adapter is None else unit_of(adapter, trace.quantity)
@@ -524,13 +525,20 @@ class AnalysisAdapter(DeviceAdapter):
                 trace.adapter = adapter
                 trace.note = ''
                 trace.scope_key = None
-                if is_camera(adapter):
-                    self._switch_on(adapter, CAMERA_QUANTITIES[trace.quantity][2], trace)
             if is_camera(adapter):
-                if CAMERA_QUANTITIES[trace.quantity][2] == 'frame':
+                source = CAMERA_QUANTITIES[trace.quantity][2]
+                if source == 'frame':
                     wanted_taps[trace.device_id] = adapter
                 else:
                     wanted[trace.device_id] = adapter
+                    wanted_holds[(trace.device_id, source)] = adapter
+        for key in list(self._holds):
+            if wanted_holds.get(key) is not self._holds[key]:
+                self._holds.pop(key).release(key[1], self)
+        for key, adapter in wanted_holds.items():
+            if key not in self._holds:
+                adapter.require(key[1], self)
+                self._holds[key] = adapter
         for device_id in list(self._frame_taps):
             tap = self._frame_taps[device_id]
             if wanted_taps.get(device_id) is not tap.adapter:
@@ -549,16 +557,6 @@ class AnalysisAdapter(DeviceAdapter):
         for device_id, adapter in wanted.items():
             if device_id not in self._camera_listeners:
                 self._camera_listeners[device_id] = (adapter, adapter.add_listener())
-
-    @staticmethod
-    def _switch_on(adapter, feature, trace):
-        try:
-            if feature == 'fit' and not adapter.fit_describe().get('fitting'):
-                adapter.command('fit_on', {})
-            elif feature == 'com' and not adapter.com_describe().get('com'):
-                adapter.command('com_on', {})
-        except Exception as error:
-            trace.note = f'could not switch the {feature} on: {error}'
 
     def _drain_cameras(self, traces, now):
         by_device = {}

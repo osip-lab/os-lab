@@ -82,7 +82,7 @@ def test_measure_reduces_to_median_per_camera():
     fake = FakeKalishlot()
     m = ComMeasure(CAMS, samples=9, delay_s=0.0, request=fake)
     m.ensure_on()
-    assert all(fake.com.values())
+    assert not any(p and p['name'] == 'com_on' for _, p in fake.calls), 'nothing switched on in the box'
     cm = m()
     assert abs(cm.metrics['basler_com_x'].value - 1000.0) < 0.2
     assert abs(cm.metrics['ximea_com_y'].value - 790.0) < 0.2

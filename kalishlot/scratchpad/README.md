@@ -54,7 +54,8 @@ fits.mean('w_x', max_age_s=3)  # (mean, std, n)
   `com`, ...). It reconnects by itself when the device is closed, lent to
   a script, or kalishlot restarts.
 - `CameraFits` — keeps a camera box's latest Gaussian-fit results. **The fit
-  must be switched on in the box.** Widths are 1/e² intensity radii in mm.
+  must be switched on in the box** (or needed by something else in kalishlot,
+  e.g. an analysis-box row: the camera fits on demand, adapters/camera_demand.py). Widths are 1/e² intensity radii in mm.
   `w_x` / `w_y` are projected on the sensor axes, so they can be compared
   across cameras even when the beam's major axis flips between them.
 

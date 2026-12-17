@@ -95,14 +95,11 @@ def check_adapter():
     cam.open()
     try:
         assert cam.describe()['com'] is False and 'com_on' in cam.describe()['commands']
-        try:
-            cam.com_samples(1, timeout=0.2)
-        except RuntimeError:
-            pass
-        else:
-            raise AssertionError('samples while off')
-        cam.command('com_on', {})
+        assert cam.describe()['com_running'] is False
+        # on demand: asking for samples is enough, the box's checkbox stays off
         samples = cam.com_samples(3, timeout=5)
+        assert cam.describe()['com'] is False and cam.describe()['com_running'] is True
+        cam.command('com_on', {})
         assert all(s['valid'] for s in samples), samples
         for s in samples:
             phase = 2 * np.pi * s['frame_time_s'] / cam.ORBIT_PERIOD_S

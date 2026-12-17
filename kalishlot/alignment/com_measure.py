@@ -91,14 +91,14 @@ class ComMeasure:
         return {d['device_id']: d for d in self._request(f'{self.url}/api/devices')}
 
     def ensure_on(self):
-        """Check every camera is open in kalishlot, and turn its centre of mass on."""
+        """Check every camera is open in kalishlot. The centre of mass needs no
+        switching on: the cameras compute it on demand, and every com_samples
+        request keeps it computed for a minute (adapters/camera_demand.py)."""
         open_devices = self.devices()
         for name, device_id in self.cameras.items():
             if device_id not in open_devices:
                 raise RuntimeError(f'camera {name} ({device_id}) is not open in kalishlot; '
                                    f'open: {sorted(open_devices)}')
-            if not open_devices[device_id].get('com'):
-                self._command(device_id, 'com_on')
 
     def marker_target(self, markers, tolerance_px=3.0, **kw):
         """VectorTarget putting each camera's CoM on a marker of that camera.

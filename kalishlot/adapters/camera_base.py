@@ -31,6 +31,14 @@ not of the whole sensor. describe() carries the ROI's position on the sensor
 ('roi') and the uncropped size ('sensor_full') for the readouts that want
 absolute coordinates.
 
+Fit and centre of mass on demand
+--------------------------------
+Computed while anyone needs them, once however many do (camera_demand.py):
+the box's checkboxes (fit_on / com_on) only say the box shows them. Other
+consumers say they need them with require(feature, holder) / release(feature,
+holder) (continuous, e.g. the analysis box) or lease(feature) (each call keeps
+it computed for LEASE_S; com_samples leases by itself), feature 'fit' or 'com'.
+
 Frame taps
 ----------
 add_frame_tap(callback) / remove_frame_tap(callback): callback(frame) runs in
@@ -229,6 +237,29 @@ class CameraAdapterBase(CameraFitMixin, CameraComMixin, CameraMarkersMixin,
         self._store_display_frame(display)
         self._store_fit_frame(frame)
         self._store_com_frame(frame, roi)
+
+    # ------------------------------------------------- fit / CoM on demand
+    def _demand(self, feature):
+        if feature == 'fit':
+            return self._fit_demand
+        if feature == 'com':
+            return self._com_demand
+        raise ValueError(f'unknown feature {feature!r} (fit or com)')
+
+    def require(self, feature, holder):
+        """Compute `feature` ('fit' / 'com') until release(feature, holder),
+        whatever the box shows."""
+        self._demand(feature).add(holder)
+        if feature == 'fit':
+            self._refit_now()
+
+    def release(self, feature, holder):
+        self._demand(feature).discard(holder)
+
+    def lease(self, feature, seconds=None):
+        """Compute `feature` for the next `seconds` (default LEASE_S) at least."""
+        demand = self._demand(feature)
+        demand.extend() if seconds is None else demand.extend(float(seconds))
 
     # ----------------------------------------------------------- frame taps
     def add_frame_tap(self, callback):

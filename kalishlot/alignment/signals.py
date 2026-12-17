@@ -104,13 +104,14 @@ class ComSignals:
         return quantity in COM_QUANTITIES and self._is_camera(devices.get(device_id))
 
     def prepare(self, ids, devices):
-        """Turn the centre of mass on where it is off (shown in the camera box)."""
+        """Have the cameras compute the centre of mass from now on. On demand
+        (adapters/camera_demand.py): nothing is ticked in the camera box, and
+        every com_samples call below keeps it computed."""
         for device_id in {split_id(i)[0] for i in ids}:
             adapter = devices.get(device_id)
             if adapter is None:
                 raise RuntimeError(f'camera {device_id} is not open')
-            if not adapter.com_describe().get('com'):
-                adapter.command('com_on', {})
+            adapter.lease('com')
 
     def measure(self, ids, devices, since):
         by_camera = {}

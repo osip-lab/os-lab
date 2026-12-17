@@ -31,7 +31,7 @@ GOAL = {'basler_camera:1': (1077.1, 705.8), 'ximea_camera:2': (1051.0, 844.6)}
 
 class FakeCamera:
     """What the aligner uses of a camera adapter: com_samples, com_describe,
-    command('com_on'), describe()['markers']."""
+    lease('com'), describe()['markers']."""
 
     def __init__(self, device_id, rows, motion, slow_s=0.0):
         self.device_id, self.rows, self.motion = device_id, rows, motion
@@ -49,14 +49,15 @@ class FakeCamera:
     def com_command(self, name, args):
         return None
 
-    def command(self, name, args):
-        assert name == 'com_on'
+    def lease(self, feature, seconds=None):
+        assert feature == 'com'
         self.com = True
-        return {'ok': True}
+
+    def command(self, name, args):
+        raise AssertionError(f'the aligner sent {name!r}: nothing is switched on in the box')
 
     def com_samples(self, n=1, since=None, timeout=5.0):
-        if not self.com:
-            raise RuntimeError('the centre of mass is off on this camera')
+        self.com = True                  # a request is a need (camera_demand.py)
         time.sleep(self.slow_s)
         p = np.array([self.motion.axes[f'p{c}']._raw.true_position for c in range(1, 5)])
         s = START + J @ p
@@ -129,7 +130,7 @@ def test_dry_run_moves_nothing():
     assert np.allclose([r['miss'] for r in rows], [-77.1, 54.2, 69.0, -54.4], atol=1.0), rows
     assert all(r['ok'] is False for r in rows)
     assert all(motion.axes[f'p{c}'].position == 0 for c in range(1, 5))
-    assert devices['basler_camera:1'].com          # the centre of mass was switched on
+    assert devices['basler_camera:1'].com          # the centre of mass was asked for
 
 
 def test_run_reaches_every_marker_within_its_tolerance():

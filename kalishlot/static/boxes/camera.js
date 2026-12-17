@@ -1471,6 +1471,9 @@ export function createCameraBox(device, container, sendCommand) {
         updateFitMarkerButton();
         updateInfo();  // the fit cells come and go with the checkbox
       } else if (event.type === 'fit') {
+        // the server also fits for others (the analysis box, the aligner)
+        // while this box's checkbox is off: shown only when it is on
+        if (!fitCheck.checked) return;
         if (event.success) {
           fitParams = event.params;
           fitCross = event.cross ?? null;

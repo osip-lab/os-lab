@@ -157,6 +157,15 @@ Conventions the existing frontend already understands:
   sensor, or the ROI — see above); the frontend scales them using
   `describe()['sensor_shape']` (add it next to the possibly-downsampled
   `frame_shape`).
+  **Fit and centre of mass run on demand** (`adapters/camera_demand.py`):
+  while the box shows them (`fit_on` / `com_on`, all that `fit_status`,
+  `com_status` and `describe()['fitting']` / `['com']` report) or while another
+  consumer needs them: `require(feature, holder)` / `release(feature, holder)`
+  for a continuous need (the analysis box), `lease(feature)` for a
+  request-based one (the aligner; `com_samples` leases by itself, so scripts
+  over HTTP need nothing switched on). `describe()['fit_running']` /
+  `['com_running']` say whether they are computed now. The work is done once
+  however many need it, and a box with its checkbox off ignores the results.
   The **fit trigger** handles blinking beams (e.g. resonator transmission
   during a scan): frames whose brightness — mean inside the guess circle's
   bounding square, else a 99th-percentile measure, both in counts above
