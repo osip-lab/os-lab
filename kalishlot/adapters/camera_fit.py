@@ -2,6 +2,9 @@
 
 Mixin adding the fit vocabulary on top of DeviceAdapter: commands fit_on /
 fit_off / set_guess / clear_guess, and 'fit' / 'fit_status' / 'guess' events.
+Also the frame trigger: set_fit_threshold, and auto_trigger - watch every
+frame's brightness for AUTO_TRIGGER_S, then set the threshold to
+AUTO_TRIGGER_FRACTION of the brightest ('auto_trigger' events say how it went).
 The fit runs on demand (camera_demand.py): while the box shows it (fit_on,
 the only thing 'fit_status' and describe()['fitting'] report) or while another
 consumer needs it (require / lease on the camera base). 'fit' events are sent
@@ -37,6 +40,8 @@ from .camera_demand import Demand  # noqa: E402
 
 CROSS_SECTION_STEP = 4  # send every 4th pixel of the row/column cuts
 BRIGHTNESS_EMIT_INTERVAL_S = 0.2  # live readout rate for the trigger control
+AUTO_TRIGGER_S = 5.0          # auto_trigger: how long the frames are watched
+AUTO_TRIGGER_FRACTION = 0.9   # ... and the threshold, of the brightest one
 
 
 class CameraFitMixin:
@@ -54,6 +59,9 @@ class CameraFitMixin:
         self._fit_threshold = 0.0
         self._last_frame = None  # newest full-resolution frame shown
         self._last_brightness_emit = 0.0
+        # auto_trigger while it watches: {'max', 'frames', 'fraction', 'timer'}
+        self._auto_trigger = None
+        self._auto_trigger_lock = threading.Lock()
 
     def _passes_trigger(self, frame, force=False):
         """Whether a frame is bright enough to be shown and fitted.
@@ -71,9 +79,15 @@ class CameraFitMixin:
         second, with whether the view is holding. `force` lets a frame
         through regardless - a single frame that was asked for is shown.
         """
-        if self._fit_threshold <= 0 and not self._fit_demand.active():
+        watching = self._auto_trigger is not None
+        if self._fit_threshold <= 0 and not self._fit_demand.active() and not watching:
             return True
         brightness = beam_brightness(frame, self._fit_guess)
+        if watching:
+            with self._auto_trigger_lock:
+                if self._auto_trigger is not None:
+                    self._auto_trigger['max'] = max(self._auto_trigger['max'], brightness)
+                    self._auto_trigger['frames'] += 1
         passes = (force or self._fit_threshold <= 0
                   or brightness >= self._fit_threshold)
         now = time.monotonic()
@@ -112,7 +126,52 @@ class CameraFitMixin:
                 'fit_threshold': self._fit_threshold,
                 'pixel_size_mm': self.PIXEL_SIZE_MM}
 
+    # ---------------------------------------------------------- auto trigger
+    def _start_auto_trigger(self, seconds, fraction):
+        """Watch the brightness of every frame (the trigger's own measure, so
+        inside the guess circle when there is one) for `seconds`; then
+        _finish_auto_trigger sets the threshold. Frames below the current
+        threshold count too: the view holding does not stop the camera."""
+        with self._auto_trigger_lock:
+            if self._auto_trigger is not None:
+                raise RuntimeError('already watching the frames for the trigger')
+            timer = threading.Timer(seconds, self._finish_auto_trigger)
+            timer.daemon = True
+            self._auto_trigger = {'max': float('-inf'), 'frames': 0,
+                                  'fraction': fraction, 'timer': timer}
+        timer.start()
+        self.emit({'type': 'auto_trigger', 'state': 'watching', 'seconds': seconds})
+
+    def _finish_auto_trigger(self):
+        with self._auto_trigger_lock:
+            watched, self._auto_trigger = self._auto_trigger, None
+        if watched is None:
+            return
+        brightest, frames = watched['max'], watched['frames']
+        if frames == 0:
+            self.emit({'type': 'auto_trigger', 'state': 'failed',
+                       'message': 'no frames came (is the camera paused?)'})
+            return
+        if not brightest > 0:
+            self.emit({'type': 'auto_trigger', 'state': 'failed',
+                       'message': f'the brightest of {frames} frames was '
+                                  f'{brightest:.0f} counts above background: '
+                                  f'no light to trigger on'})
+            return
+        self._fit_threshold = round(watched['fraction'] * brightest, 1)
+        self.emit({'type': 'fit_threshold', 'value': self._fit_threshold})
+        self.emit({'type': 'auto_trigger', 'state': 'done', 'frames': frames,
+                   'brightest': round(brightest, 1), 'value': self._fit_threshold,
+                   'fraction': watched['fraction']})
+
+    def _cancel_auto_trigger(self):
+        with self._auto_trigger_lock:
+            watched, self._auto_trigger = self._auto_trigger, None
+        if watched is not None:
+            watched['timer'].cancel()
+
     def _stop_fit(self):
+        self._cancel_auto_trigger()
         self._fit_demand.reset()
         if self._fit_loop is not None:
             self._fit_loop.stop()
@@ -154,6 +213,13 @@ class CameraFitMixin:
         if name == 'set_fit_threshold':
             self._fit_threshold = max(float(args['value']), 0.0)
             self.emit({'type': 'fit_threshold', 'value': self._fit_threshold})
+            return {'ok': True}
+        if name == 'auto_trigger':
+            seconds = float(args.get('seconds', AUTO_TRIGGER_S))
+            fraction = float(args.get('fraction', AUTO_TRIGGER_FRACTION))
+            if not (0 < seconds <= 60 and 0 < fraction <= 1):
+                raise ValueError('seconds must be in (0, 60] and fraction in (0, 1]')
+            self._start_auto_trigger(seconds, fraction)
             return {'ok': True}
         return None
 

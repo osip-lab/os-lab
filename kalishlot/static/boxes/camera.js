@@ -92,6 +92,8 @@ export function createCameraBox(device, container, sendCommand) {
         <label class="field"
                title="show (and fit) only frames at least this bright, in counts above background: a dimmer frame is dropped and the view holds the last bright one. Brightness is measured inside the guess circle when there is one, so draw it on the mode you want to catch. Empty or 0 = show every frame">
           trigger <input type="number" class="cam-trigger" data-key="T" min="0" placeholder="off"></label>
+        <button class="cam-auto-trigger" data-key="Shift+T"
+                title="watch the video for 5 s, then set the trigger to 90% of the brightest frame seen (brightness as the readout next to it measures it: inside the guess circle when there is one)">auto</button>
         <span class="cam-brightness readout"
               title="live beam brightness, counts above background: mean inside the guess circle's bounding square, or the 99th-percentile pixel when no guess circle is set. 'held' = below the trigger, the view is showing the last frame that passed"></span>
       </span>
@@ -839,6 +841,31 @@ export function createCameraBox(device, container, sendCommand) {
   triggerInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') commitTrigger(); });
   triggerInput.addEventListener('blur', commitTrigger);
 
+  // auto: the server watches every frame for a few seconds and sets the
+  // trigger itself; its 'auto_trigger' events drive the button (every viewer's)
+  const autoTriggerButton = container.querySelector('.cam-auto-trigger');
+  let autoTriggerTimer = null;
+  function showAutoTrigger(event) {
+    clearTimeout(autoTriggerTimer);
+    if (event.state === 'watching') {
+      autoTriggerButton.disabled = true;
+      autoTriggerButton.textContent = `watching ${event.seconds} s`;
+      return;
+    }
+    autoTriggerButton.disabled = false;
+    if (event.state === 'done') {
+      autoTriggerButton.textContent = 'set';
+      status.textContent = `trigger ${event.value}: ${Math.round(100 * event.fraction)}% of the brightest `
+        + `(${event.brightest}) of ${event.frames} frames`;
+    } else {
+      autoTriggerButton.textContent = 'failed';
+      status.textContent = `auto trigger: ${event.message}`;
+    }
+    autoTriggerTimer = setTimeout(() => { autoTriggerButton.textContent = 'auto'; }, 2000);
+  }
+  autoTriggerButton.onclick = () => sendCommand(device.device_id, 'auto_trigger')
+    .catch((e) => { status.textContent = e.message; });
+
   // ------------------------------------------------------------------ ROI
   // Three states as radio buttons: no crop, editing the rectangle, cropped.
   // Editing always happens on the full sensor — choosing 'edit' while cropped
@@ -1533,6 +1560,8 @@ export function createCameraBox(device, container, sendCommand) {
         paintBrightness();
       } else if (event.type === 'fit_threshold') {
         showThreshold(event.value);
+      } else if (event.type === 'auto_trigger') {
+        showAutoTrigger(event);
       } else if (event.type === 'error') {
         status.textContent = `error: ${event.message}`;
       }
