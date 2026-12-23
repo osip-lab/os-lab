@@ -34,6 +34,11 @@ _SUFFIX = {'h264': '.mp4', 'lossless': '.mkv'}
 H264_CRF = 18                    # visually transparent; 10 was 5x larger and
                                  # no more accurate (the 8-bit step dominates)
 _FALLBACK_FFMPEG = Path(r'C:\Users\OsipLab\ffmpeg\bin\ffmpeg.exe')
+# Every frame in goes out, whatever the rate. Without it ffmpeg fits the frames
+# to the container's clock and drops one whose timestamp collides: .mkv keeps
+# whole milliseconds, and 170 frames at 243.5 Hz came back as 169 (2026-12-23;
+# 300.08 Hz and 250 Hz happened not to collide).
+KEEP_EVERY_FRAME = ('-fps_mode', 'passthrough')
 
 
 def find_ffmpeg():
@@ -104,7 +109,8 @@ def save_frames(stem_path, frames, fmt='h264', fps=30.0, crf=H264_CRF):
         codec = ['-c:v', 'ffv1', '-level', '3', '-pix_fmt', pix_fmt]
 
     _run(['-y', '-f', 'rawvideo', '-pix_fmt', pix_fmt, '-s', f'{w}x{h}',
-          '-framerate', f'{fps:g}', '-i', 'pipe:0', *codec, str(path)],
+          '-framerate', f'{fps:g}', '-i', 'pipe:0', *codec, *KEEP_EVERY_FRAME,
+          str(path)],
          source.tobytes(), f'write {path.name}')
     return path, {'format': fmt, 'scale': scale}
 
@@ -136,7 +142,8 @@ def save_preview(path, frames, fps, percentile=PREVIEW_PERCENTILE):
     _run(['-y', '-f', 'rawvideo', '-pix_fmt', 'gray', '-s', f'{w}x{h}',
           '-framerate', f'{fps:g}', '-i', 'pipe:0',
           '-vf', 'pad=ceil(iw/2)*2:ceil(ih/2)*2',
-          '-c:v', 'libx264', '-crf', '18', '-pix_fmt', 'yuv420p', str(path)],
+          '-c:v', 'libx264', '-crf', '18', '-pix_fmt', 'yuv420p',
+          *KEEP_EVERY_FRAME, str(path)],
          frames8.tobytes(), f'write {path.name}')
     return path
 
