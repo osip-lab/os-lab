@@ -73,7 +73,9 @@ class DummyCameraAdapter(CameraAdapterBase):
                  'value': self.settings['exposure']},
                 {'name': 'gain', 'label': 'gain', 'unit': 'dB',
                  'min': 0.0, 'max': 23.0, 'decimals': 1,
-                 'value': self.settings['gain']}]
+                 'value': self.settings['gain']},
+                {'name': 'framerate', 'label': 'frame rate', 'unit': 'Hz',
+                 'decimals': 1, 'readonly': True, 'value': self.FRAME_RATE}]
 
     def _apply_setting(self, name, value):
         if name not in self.settings:

@@ -105,7 +105,10 @@ class CameraAdapterBase(CameraFitMixin, CameraComMixin, CameraMarkersMixin,
       _apply_setting(name, value) apply a setting; must emit — possibly later,
                                   from the device thread — 'setting_applied'
                                   with the value the HARDWARE accepted
-      _settings_schema()          list of setting dicts for describe()
+      _settings_schema()          list of setting dicts for describe(); one
+                                  with 'readonly': True is shown, not set
+                                  (the frame rate, which follows the
+                                  exposure), and is neither saved nor restored
       _sensor_shape()             [height, width] of the UNCROPPED sensor
                                   (the ROI is applied on top of it here)
 
@@ -397,7 +400,8 @@ class CameraAdapterBase(CameraFitMixin, CameraComMixin, CameraMarkersMixin,
     # -------------------------------------------------- settings persistence
     def settings_snapshot(self):
         return {'settings': {setting['name']: setting['value']
-                             for setting in self._settings_schema()},
+                             for setting in self._settings_schema()
+                             if not setting.get('readonly')},
                 'roi': self._roi,
                 'com_cut': self._com_cut,
                 'markers': self.markers_describe()['markers']}
@@ -426,7 +430,13 @@ class CameraAdapterBase(CameraFitMixin, CameraComMixin, CameraMarkersMixin,
                 applied = True
             except Exception:
                 pass  # sensor/binning changed under the stored ROI: skip it
+        # a value that is only shown (and an old layout's saved frame rate,
+        # from when the XIMEA's could be set) is not put back
+        shown_only = {setting['name'] for setting in self._settings_schema()
+                      if setting.get('readonly')}
         for name, value in (snapshot.get('settings') or {}).items():
+            if name in shown_only:
+                continue
             try:
                 self._apply_setting(name, float(value))
                 applied = True

@@ -380,54 +380,6 @@ async def check_close_notification(device_id):
             assert code == 4004, f'expected close code 4004, got {code}'
 
 
-def check_exposure_rate():
-    """Exposure and frame rate following each other (XIMEA box), against a
-    simulated camera: the rate it can keep is capped by readout, and by the
-    exposure plus a fixed overhead - which the helpers must find by asking,
-    not know."""
-    from adapters.exposure_rate import exposure_for_rate, rate_for_exposure
-
-    class Camera:
-        OVERHEAD_US, READOUT_CAP_HZ = 50.0, 500.0
-
-        def __init__(self):
-            self._exposure, self._rate = 50000.0, 10.0
-
-        @property
-        def exposure_us(self):
-            return self._exposure
-
-        @exposure_us.setter
-        def exposure_us(self, value):
-            self._exposure = min(max(value, 10.0), 1e6)
-
-        @property
-        def frame_rate_limits_hz(self):
-            return 1.0, min(self.READOUT_CAP_HZ,
-                            1e6 / (self._exposure + self.OVERHEAD_US))
-
-        @property
-        def frame_rate_hz(self):
-            return min(self._rate, self.frame_rate_limits_hz[1])
-
-        @frame_rate_hz.setter
-        def frame_rate_hz(self, value):
-            self._rate = min(max(value, 1.0), self.frame_rate_limits_hz[1])
-
-    camera = Camera()
-    exposure_for_rate(camera, 100)          # from a 50 ms exposure
-    assert abs(camera.frame_rate_hz - 100) < 1e-6, camera.frame_rate_hz
-    assert 9940 <= camera.exposure_us <= 9950, camera.exposure_us
-    rate_for_exposure(camera, 20000)
-    assert camera.exposure_us == 20000
-    assert abs(camera.frame_rate_hz - 1e6 / 20050) < 1e-6, camera.frame_rate_hz
-    exposure_for_rate(camera, 2000)         # beyond the readout cap
-    assert abs(camera.frame_rate_hz - 500) < 1e-6, camera.frame_rate_hz
-    assert 1940 <= camera.exposure_us <= 1950, camera.exposure_us
-    print('exposure and frame rate follow each other ok '
-          '(100 Hz -> 9.95 ms, 20 ms -> 49.9 Hz, 2 kHz -> capped at 500)')
-
-
 def check_picoscope_rigid_envelope():
     """A rolling window decimated at two different moments gives the same
     min/max for the samples both show, so the trace scrolls rigidly. The old
@@ -851,8 +803,10 @@ def check_camera_restore_order():
         'settings': {'exposure': 5914.0, 'gain': 5.0, 'framerate': 167.3},
         'roi': {'x': 832, 'y': 890, 'width': 476, 'height': 468}})
     assert calls[0] == 'roi', calls
-    assert set(calls[1:]) == {'exposure', 'gain', 'framerate'}, calls
-    print('camera restore order ok (ROI before exposure and rate)')
+    # the frame rate is only shown, so an old saved one is not put back
+    assert set(calls[1:]) == {'exposure', 'gain'}, calls
+    print('camera restore order ok (ROI before exposure; shown frame rate '
+          'not restored)')
 
 
 def check_synced_pipeline_show():
@@ -1315,7 +1269,6 @@ def main():
         check_camera_markers()
         check_motion_axes()
         check_camera_com()
-        check_exposure_rate()
         asyncio.run(check_loans(available[0]['address']))
         asyncio.run(check_idle_watchdog(available[0]['address']))
 

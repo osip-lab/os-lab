@@ -151,18 +151,35 @@ export function createCameraBox(device, container, sendCommand) {
   // ------------------------------------------------------------- settings
   // Number inputs from the adapter's settings schema. Commit on Enter or
   // focus loss; the input then shows the value the hardware accepted
-  // (delivered as a 'setting_applied' event). Exposure and frame rate also
-  // get a dot to drag along a line (log scale: they span decades) and
-  // :2 / ×2 buttons. On the XIMEA each one moves the other; that arrives as
-  // a 'setting_applied' for the other one, which moves its dot too.
-  const DRAGGABLE = new Set(['exposure', 'framerate']);
+  // (delivered as a 'setting_applied' event). The exposure also gets a dot
+  // to drag along a line (log scale: it spans decades) and :2 / ×2 buttons.
+  // A read-only setting (the frame rate: the most the camera can do at this
+  // exposure and ROI) is text, updated by the same events.
+  const DRAGGABLE = new Set(['exposure']);
   const DRAG_SEND_MS = 100; // at most one command per this while dragging
   const settingsSpan = container.querySelector('.cam-settings');
-  const settingInputs = {}; // name -> { input, decimals, slider }
+  const settingInputs = {}; // name -> { input, decimals, slider } or { text, decimals }
   // keyboard: the field's key, and the :2 / ×2 keys of the draggable ones
-  const SETTING_KEYS = { exposure: 'E', gain: 'Shift+G', framerate: 'H' };
-  const STEP_KEYS = { exposure: ['[', ']'], framerate: ['Shift+[', 'Shift+]'] };
+  const SETTING_KEYS = { exposure: 'E', gain: 'Shift+G' };
+  const STEP_KEYS = { exposure: ['[', ']'] };
   for (const setting of device.settings ?? []) {
+    if (setting.readonly) {
+      const label = document.createElement('span');
+      label.className = 'field cam-readonly';
+      label.textContent = `${setting.label} `;
+      label.title = setting.name === 'framerate'
+        ? 'the most the camera can do at this exposure and ROI' : '';
+      const text = document.createElement('span');
+      text.className = 'cam-readonly-value';
+      text.textContent = setting.value.toFixed(setting.decimals);
+      const unit = document.createElement('span');
+      unit.textContent = setting.unit;
+      unit.className = 'unit';
+      label.append(text, unit);
+      settingInputs[setting.name] = { text, decimals: setting.decimals };
+      settingsSpan.appendChild(label);
+      continue;
+    }
     const label = document.createElement('label');
     label.className = 'field';
     label.textContent = `${setting.label}`;
@@ -264,7 +281,7 @@ export function createCameraBox(device, container, sendCommand) {
     // While dragging, commands go out throttled, and the camera's replies
     // for this setting are ignored until release so the dot doesn't jump
     // back under the pointer. The range is frozen at the press so the scale
-    // holds still when the other setting moves this one's max.
+    // holds still while dragging.
     const flush = () => {
       if (!dragging) return;
       dragging.timer = null;
@@ -311,12 +328,13 @@ export function createCameraBox(device, container, sendCommand) {
     };
   }
 
-  function showAppliedSetting(name, value, max) {
+  function showAppliedSetting(name, value) {
     const entry = settingInputs[name];
     if (!entry) return;
-    // a ceiling that moves with other settings (the XIMEA's frame rate
-    // with its exposure) comes along with the value
-    if (max != null) entry.input.max = max;
+    if (entry.text) {
+      entry.text.textContent = value.toFixed(entry.decimals);
+      return;
+    }
     if (entry.slider?.dragging) return;
     entry.input.value = value.toFixed(entry.decimals);
     entry.input.dataset.committed = entry.input.value;
@@ -1463,7 +1481,7 @@ export function createCameraBox(device, container, sendCommand) {
     onEvent(event) {
       if (event.type === 'status') setPlaying(event.playing);
       else if (event.type === 'setting_applied') {
-        showAppliedSetting(event.name, event.value, event.max);
+        showAppliedSetting(event.name, event.value);
       }
       else if (event.type === 'fit_status') {
         fitCheck.checked = event.enabled;

@@ -8,6 +8,10 @@ CameraStreamer.submit() and the accepted (clamped) value comes back to the
 browser as a 'setting_applied' event. The ROI goes the same way, except that
 pylon locks the geometry nodes while grabbing, so StreamerROIMixin applies it
 through submit_offline() — see camera_base.py.
+
+The frame rate is not a setting: the camera runs as fast as the exposure, the
+ROI and the link throughput limit allow, and the box shows the rate that gives
+(pylon's ResultingFrameRate), re-read whenever one of those changes.
 """
 
 import sys
@@ -32,6 +36,9 @@ class BaslerCameraAdapter(StreamerROIMixin, CameraAdapterBase):
     LEVELS_MAX = 4095  # Mono12
     PIXEL_SIZE_MM = 5.5 / 1000.0  # acA2040 pixel pitch
     RESTORE_SETTLE_S = 0.5  # settings apply on the streamer thread
+    # asked for as the frame rate, so it never caps: the camera clips it to
+    # its own ceiling, and the exposure, ROI and link decide the rate
+    UNCAPPED_RATE_HZ = 1e6
 
     _open_serials = set()
     _open_lock = threading.Lock()
@@ -85,6 +92,10 @@ class BaslerCameraAdapter(StreamerROIMixin, CameraAdapterBase):
         self.camera.set_roi_full()
         width, height = self.camera.max_frame_size
         self._shape = [height, width]
+        # The device layer opens at a 10 Hz cap; asking for more than the
+        # camera can do leaves the exposure and readout to set the rate.
+        self.camera.frame_rate_hz = self.UNCAPPED_RATE_HZ
+        self._settings['framerate'] = self.camera.resulting_frame_rate
         self.streamer = CameraStreamer(self.camera,
                                        on_frame=self._on_frame,
                                        on_error=self._on_error)
@@ -118,7 +129,10 @@ class BaslerCameraAdapter(StreamerROIMixin, CameraAdapterBase):
                  'value': self._settings.get('exposure', 0.0)},
                 {'name': 'gain', 'label': 'gain', 'unit': 'dB',
                  'min': gain_min, 'max': gain_max, 'decimals': 1,
-                 'value': self._settings.get('gain', 0.0)}]
+                 'value': self._settings.get('gain', 0.0)},
+                {'name': 'framerate', 'label': 'frame rate', 'unit': 'Hz',
+                 'decimals': 1, 'readonly': True,
+                 'value': self._settings.get('framerate', 0.0)}]
 
     def _apply_setting(self, name, value):
         if name not in ('exposure', 'gain'):
@@ -134,8 +148,20 @@ class BaslerCameraAdapter(StreamerROIMixin, CameraAdapterBase):
             self._settings[name] = accepted
             self.emit({'type': 'setting_applied', 'name': name,
                        'value': accepted})
+            if name == 'exposure':
+                self._show_frame_rate(camera)
 
         self.streamer.submit(apply)
+
+    def _after_roi_applied(self, camera):
+        # fewer rows to read out: a faster rate at the same exposure
+        self._show_frame_rate(camera)
+
+    def _show_frame_rate(self, camera):
+        """Re-read the rate the camera now runs at and send it to the box."""
+        self._settings['framerate'] = camera.resulting_frame_rate
+        self.emit({'type': 'setting_applied', 'name': 'framerate',
+                   'value': self._settings['framerate']})
 
     # ---------------------------------------------- streaming-thread callbacks
     def _on_frame(self, frame):
