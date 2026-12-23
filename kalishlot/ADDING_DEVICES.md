@@ -383,7 +383,9 @@ from the camera frames themselves through a frame tap (`FRAME_QUANTITIES` and
 `frame_values`: a new number from the image is one entry in each, no camera-box
 feature needed), from its data buffers (the
 scope's rings: `_read_scope`, min/max per bin so peaks survive any window), or by
-polling (motion axis positions). A missing value is `None` (a gap), never 0. Lines
+polling (motion axis positions). Computed numbers from those buffers are fine too: the
+photodiode's fundamental peak height (`fund.D.by.B`, `_read_peaks`, the aligner's
+`alignment/scope_peaks.py` on blocks of the rings). A missing value is `None` (a gap), never 0. Lines
 share a y axis per unit (first unit left, second right, a third is not drawn), so
 give comparable quantities the same unit string (lengths in `um`).
 `python kalishlot/test_analysis.py` tests it without hardware.

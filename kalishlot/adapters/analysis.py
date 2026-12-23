@@ -29,6 +29,15 @@ Where the numbers come from (catalog() lists what the open boxes offer):
            box does: min/max per bin (STORE_BINS bins per window), so a narrow
            peak is never lost however long the window. Up to the ring's length
            (~60 s) is filled in at once when a row starts.
+           Also the photodiode's fundamental peak height (what the aligner
+           maximizes, alignment/scope_peaks.py): one point per PEAK_BLOCK_S
+           of samples, lengthened while the block holds too few usable peaks
+           (it fell into a stall of the scan). Normalized for where in the
+           scan, on a monitor channel ('fund.D.by.B'), or not ('fund.D'). The
+           normalization is calibrated off the last CALIBRATION_PERIODS of the
+           scan already in the rings when the row starts (or the stream
+           restarts, or the box is cleared): no waiting, but it takes the
+           coupling of then as its reference shape.
   axes     a motion box's axis positions, polled.
 A failed fit, a spot-less frame, a closed box or a restarted scope stream is a
 gap (None), never a zero.
@@ -56,6 +65,8 @@ import time
 
 import numpy as np
 
+from alignment import scope_peaks
+
 from .base import DeviceAdapter
 from .frame_stats import frame_levels
 
@@ -70,6 +81,10 @@ MAX_SHOWN = 1200           # points per row per chart event (min/max per bucket 
 STORE_BINS = 4000          # scope rows: min/max bins kept per window
 SCOPE_BACKFILL_S = 60.0    # the scope rings hold ~70 s; fill a new row from them
 FRAME_SAMPLE_S = 0.1       # camera frames measured here: at most 10 per second
+PEAK_BLOCK_S = 1.0         # photodiode peak rows: samples per point
+PEAK_EXTEND_S = 0.25       # ... lengthened by this while too few usable peaks
+PEAK_HISTORY_S = 20.0      # of the scan monitor, for its period
+PEAK_RETRY_S = 5.0         # a failed calibration is tried again after this
 MAX_POINTS = 200_000       # hard cap per row, whatever the window
 COLORS = ['#4e9ad6', '#e0a040', '#5cb85c', '#d9534f', '#b07cd8', '#46c1c1',
           '#e07bb4', '#c8c85a', '#9aa1b5', '#ff8c42', '#7fb2ff', '#a8e06c']
@@ -144,8 +159,15 @@ def quantities_of(adapter):
         return [{'key': k, 'label': label, 'unit': unit}
                 for k, (label, unit, _) in CAMERA_QUANTITIES.items()]
     if is_scope(adapter):
-        return [{'key': f'ch.{name}', 'label': f'channel {name}', 'unit': 'V'}
-                for name, config in adapter.scope.channels.items() if config.get('enabled')]
+        enabled = [name for name, config in adapter.scope.channels.items() if config.get('enabled')]
+        out = [{'key': f'ch.{name}', 'label': f'channel {name}', 'unit': 'V'} for name in enabled]
+        for ch in enabled:
+            out += [{'key': f'fund.{ch}.by.{ref}', 'unit': 'V',
+                     'label': f'{ch} fundamental peaks, scan on {ref}'}
+                    for ref in enabled if ref != ch]
+            out.append({'key': f'fund.{ch}', 'unit': 'V',
+                        'label': f'{ch} fundamental peaks (not normalized)'})
+        return out
     if is_motion(adapter):
         out = []
         for name, axis in adapter.axes.items():
@@ -156,6 +178,41 @@ def quantities_of(adapter):
             out.append({'key': f'axis.{name}', 'label': f'axis {name}', 'unit': units})
         return out
     return []
+
+
+def parse_fund(quantity):
+    """'fund.D' -> ('D', None); 'fund.D.by.B' -> ('D', 'B')."""
+    parts = quantity.split('.')
+    return parts[1], (parts[3] if len(parts) == 4 else None)
+
+
+def calibrate_from_ring(scope, channel, ref, written):
+    """A scope_peaks.ScanProfile from the last CALIBRATION_PERIODS of the
+    scan already recorded (samples up to `written`), or a reason (str)."""
+    rate = float(scope.sample_rate_hz)
+    history = scope.read_span(ref, max(written - int(PEAK_HISTORY_S * rate), 0), written)
+    if history is None or len(history) < rate:
+        return 'too little of the scan recorded yet'
+    period = scope_peaks.scan_period(scope.to_volts(ref, history), 1.0 / rate)
+    if period is None:
+        return f'no scan seen on channel {ref} (is the scan on?)'
+    n = int(min(scope_peaks.CALIBRATION_PERIODS * period, SCOPE_BACKFILL_S) * rate)
+    if n > written:
+        return f'recording the scan ({n / rate:.0f} s needed)'
+    volts = scope.read_span(channel, written - n, written)
+    ref_adc = scope.read_span(ref, written - n, written)
+    if volts is None or ref_adc is None:
+        return 'samples no longer in the scope\'s buffer'
+    volts = scope.to_volts(channel, volts)
+    if clipped(scope, channel, volts):
+        return f'channel {channel} clipped - raise its range'
+    return scope_peaks.ScanProfile.calibrate(volts, scope.to_volts(ref, ref_adc), 1.0 / rate,
+                                             period_s=period)
+
+
+def clipped(scope, channel, volts):
+    return bool(len(volts)) and \
+        float(np.abs(volts).max()) >= 0.999 * scope.channels[channel]['range_v']
 
 
 def unit_of(adapter, quantity):
@@ -251,6 +308,9 @@ class Trace:
         self.scope_key = None        # (stream generation, rate, samples per bin)
         self.next_index = None       # next scope sample to read
         self.last_poll = 0.0
+        self.profile = None          # fund rows: the scan normalization
+        self.block_s = PEAK_BLOCK_S  # fund rows: the block being measured
+        self.last_try = -math.inf    # fund rows: the last calibration attempt
 
     def same_source(self, row):
         return (row['device_id'], row['quantity']) == (self.device_id, self.quantity)
@@ -408,6 +468,7 @@ class AnalysisAdapter(DeviceAdapter):
             with self._lock:
                 for trace in self.traces.values():
                     trace.points.clear()
+                    trace.profile, trace.last_try = None, -math.inf   # calibrate afresh
             self._emit_traces()
             return {'ok': True}
         if name == 'export':
@@ -467,6 +528,8 @@ class AnalysisAdapter(DeviceAdapter):
                     continue
                 if is_scope(adapter) and trace.quantity.startswith('ch.'):
                     self._read_scope(trace, adapter, window)
+                elif is_scope(adapter) and trace.quantity.startswith('fund.'):
+                    self._read_peaks(trace, adapter, window, now)
                 elif is_motion(adapter) and trace.quantity.startswith('axis.'):
                     if now - trace.last_poll >= AXIS_POLL_S:
                         trace.last_poll = now
@@ -640,6 +703,72 @@ class AnalysisAdapter(DeviceAdapter):
         for i, a, b in zip(starts, lo, hi):
             trace.points.append((to_host(i + per_bin / 4), float(a)))
             trace.points.append((to_host(i + 3 * per_bin / 4), float(b)))
+
+    @staticmethod
+    def _read_peaks(trace, adapter, window_s, now):
+        """Fundamental peak height rows: every whole block of new samples
+        (both channels) is one point, at the block's middle."""
+        scope = adapter.scope
+        channel, ref = parse_fund(trace.quantity)
+        channels = [c for c in (channel, ref) if c]
+        written = [scope.samples_written(c) for c in channels]
+        if any(w is None for w in written):
+            trace.note = 'channel not streaming'
+            return
+        written = min(written)
+        rate = float(scope.sample_rate_hz)
+        dt = 1.0 / rate
+        key = (scope.stream_generation, rate)
+        if trace.scope_key != key:
+            if trace.scope_key is not None:
+                trace.add(now, None)
+            trace.scope_key, trace.next_index = key, None
+            trace.profile, trace.last_try = None, -math.inf
+            trace.block_s = PEAK_BLOCK_S
+        if ref and trace.profile is None:
+            if now - trace.last_try < PEAK_RETRY_S:
+                return
+            trace.last_try = now
+            profile = calibrate_from_ring(scope, channel, ref, written)
+            if isinstance(profile, str):
+                trace.note = f'calibrating: {profile}'
+                return
+            trace.profile = profile
+            trace.note = ''
+        margin = int(round(scope_peaks.margin_s() * rate))
+        if trace.next_index is None:     # a new row: fill in from the rings
+            trace.next_index = max(written - int(min(window_s, SCOPE_BACKFILL_S) * rate), 0) + margin
+        anchor = scope.sample_at_host_time(now)
+        if anchor is None:
+            return
+        period = trace.profile.period_s if trace.profile is not None else None
+        most = PEAK_BLOCK_S + (period or PEAK_BLOCK_S)
+        while True:
+            n = int(round(trace.block_s * rate))
+            first, stop = trace.next_index - margin, trace.next_index + n + margin
+            if stop > written:
+                return
+            data = {c: scope.read_span(c, first, stop) for c in channels}
+            if any(d is None or len(d) != stop - first for d in data.values()):
+                trace.add(now, None)     # overwritten meanwhile: skip ahead
+                trace.next_index = written - margin
+                trace.block_s = PEAK_BLOCK_S
+                return
+            volts = scope.to_volts(channel, data[channel])
+            t = now + (trace.next_index + n / 2 - anchor) / rate
+            if clipped(scope, channel, volts):
+                value, reason = None, f'channel {channel} clipped - raise its range'
+            else:
+                value, _, count, reason = scope_peaks.measure_peaks(
+                    volts, dt, scope.to_volts(ref, data[ref]) if ref else None,
+                    trace.profile, margin=margin)
+                if reason and count < scope_peaks.MIN_PEAKS and trace.block_s + 1e-9 < most:
+                    trace.block_s = min(trace.block_s + PEAK_EXTEND_S, most)
+                    continue
+            trace.add(t, value)
+            trace.note = reason
+            trace.next_index += n
+            trace.block_s = PEAK_BLOCK_S
 
     # ------------------------------------------------------------- events
     def traces_event(self, now=None):

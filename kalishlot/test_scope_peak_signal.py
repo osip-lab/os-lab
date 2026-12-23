@@ -23,6 +23,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from adapters.aligner import AlignerAdapter  # noqa: E402
+from adapters.analysis import AnalysisAdapter  # noqa: E402
 from adapters.base import DeviceAdapter  # noqa: E402
 from adapters.motion_axes import MotionAxesAdapter  # noqa: E402
 from alignment import scope_peaks  # noqa: E402
@@ -275,9 +276,54 @@ def test_aligner_maximizes_the_fundamental():
     print('aligner maximizes the fundamental ok')
 
 
+def test_analysis_rows():
+    """The same measurement as an Analysis box row: calibrated off the
+    rings at once, one point per second, following the coupling."""
+    level = [1.0]
+    scope = FakeScopeAdapter(lambda: level[0])
+    devices = {'picoscope:SIM': scope}
+    box = AnalysisAdapter('main')
+    box.registry = lambda: (devices, {})
+    try:
+        keys = [q['key'] for q in box.catalog()['boxes'][0]['quantities']]
+        assert keys == ['ch.B', 'ch.D', 'fund.B.by.D', 'fund.B', 'fund.D.by.B', 'fund.D'], keys
+        wait_history(scope, 4)                      # 3 periods in the rings already
+        box.command('set_setup', {'setup': {'rows': [
+            {'id': 'n', 'device_id': 'picoscope:SIM', 'quantity': 'fund.D.by.B'},
+            {'id': 'p', 'device_id': 'picoscope:SIM', 'quantity': 'fund.D'}], 'window_s': 30}})
+        box.open()
+        time.sleep(0.5)
+        rows = {r['id']: r for r in box.traces_event()['rows']}
+        assert rows['n']['note'] == '', rows['n']['note']
+        assert box.traces['n'].profile is not None
+        backfill = [v for v in rows['n']['v'] if v is not None]
+        assert len(backfill) >= 3, rows['n']                 # the rings, filled in
+        time.sleep(3)
+        v = np.array([p[1] for p in box.traces['n'].points if p[1] is not None])
+        assert v.std() / v.mean() < 0.03, v
+        plain = [p[1] for p in box.traces['p'].points if p[1] is not None]
+        assert len(plain) >= 5, plain
+        level[0] = 0.8
+        mark = time.time() + 0.5
+        time.sleep(4)
+        lower = np.array([p[1] for p in box.traces['n'].points if p[0] > mark and p[1] is not None])
+        ratio = lower.mean() / v.mean()
+        assert len(lower) >= 2 and abs(ratio - 0.8) < 0.03, (ratio, lower)
+        # a restarted stream: a gap, then calibrated afresh
+        scope.scope.stream_generation += 1
+        time.sleep(0.3)
+        assert any(p[1] is None for p in box.traces['n'].points)
+        print(f'analysis rows ok: {v.mean():.4f} V +-{v.std() / v.mean():.1%}, '
+              f'x{ratio:.3f} at 0.8 coupling')
+    finally:
+        box.close()
+        scope.close()
+
+
 def main():
     test_module_stalls_and_profile()
     test_provider_follows_the_coupling()
+    test_analysis_rows()
     test_aligner_maximizes_the_fundamental()
     print('all scope peak signal tests passed')
 

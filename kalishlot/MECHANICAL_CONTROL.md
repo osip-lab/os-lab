@@ -930,6 +930,8 @@ The GUI for the loop: `adapters/aligner.py` + `static/boxes/aligner.js`, a virtu
   of recording at the coupling the run starts from. On the lab recordings: 1 s window 7% -> 2%
   scatter, 3 s 1.8% -> ~1%. `fund_<ch>` is the same without normalization. Needs >= 3 samples per
   peak width (10 kS/s gives ~8.5) and an unclipped photodiode channel; else invalid with the reason.
+  The Analysis box plots the same number (`fund.D.by.B` / `fund.D`, one point per 1 s block),
+  calibrated off the last 3 periods already in the scope's rings, to watch it drift before a run.
   Details: `alignment/scope_peaks.py`). A new kind of signal = a provider class listed in `PROVIDERS`.
 - **Axes stay owned by their motion box.** A run claims the boxes of its controls
   (`MotionAxesAdapter.claim`): the jog box refuses other moves and shows "in use by aligner"; E-STOP

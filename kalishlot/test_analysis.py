@@ -138,7 +138,8 @@ def test_catalog():
     cat = {b['device_id']: b for b in box.catalog()['boxes']}
     assert set(cat) == {'dummy_camera:1', 'picoscope:S1', 'motion_axes:m'}, cat.keys()
     assert cat['dummy_camera:1']['name'] == 'near camera'
-    assert [q['key'] for q in cat['picoscope:S1']['quantities']] == ['ch.A'], 'only enabled channels'
+    assert [q['key'] for q in cat['picoscope:S1']['quantities']] == ['ch.A', 'fund.A'], \
+        'only enabled channels'
     keys = [q['key'] for q in cat['dummy_camera:1']['quantities']]
     assert 'fit.w_major' in keys and 'fit.ratio' in keys and 'levels.p99' in keys
     print('catalog ok')
