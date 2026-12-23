@@ -150,38 +150,71 @@ async function renderViewport() {
   return new Promise((resolve) => shot.toBlob(resolve, 'image/png'));
 }
 
-function flashScreenshotButton(text) {
-  screenshotButton.textContent = text;
-  setTimeout(() => { screenshotButton.textContent = 'screenshot'; }, 2000);
+// One box as on screen - its header and everything in it - drawn the same
+// way, but only that element.
+async function renderElement(element) {
+  const shot = await htmlToImage.toCanvas(element, {
+    pixelRatio: window.devicePixelRatio || 1,
+  });
+  return new Promise((resolve) => shot.toBlob(resolve, 'image/png'));
 }
 
-let screenshotBusy = false;   // a flag, not .disabled: that would be in the picture
-screenshotButton.onclick = async () => {
-  if (screenshotBusy) return;
-  screenshotBusy = true;
-  const blob = renderViewport();
+// The PNG a render is making, to the clipboard; where there is no image
+// clipboard (it needs localhost or https), to a file named <stem>_<time>.png.
+// Call it in the click itself, with the render's promise: the render takes
+// longer than the browser keeps the click's permission to write the clipboard.
+// A write that never settles (seen when the page had no click to go by)
+// counts as failed CLIPBOARD_WAIT_MS after the picture is ready.
+const CLIPBOARD_WAIT_MS = 3000;
+async function copyPng(blob, stem) {
   try {
-    // handed over as a promise, in the click itself: the render takes longer
-    // than the browser keeps the click's permission to write the clipboard
-    await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
-    flashScreenshotButton('copied');
+    const written = navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+    const stuck = Promise.resolve(blob).then(() => new Promise((_, reject) => {
+      setTimeout(() => reject(new Error('clipboard did not answer')), CLIPBOARD_WAIT_MS);
+    }));
+    await Promise.race([written, stuck]);
+    return 'copied';
   } catch {
-    try {   // no image clipboard here (needs localhost or https): a file
-      const link = document.createElement('a');
-      link.href = URL.createObjectURL(await blob);
-      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-      link.download = `dashboard_${stamp}.png`;
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(link.href), 5000);
-      flashScreenshotButton('saved as file');
-    } catch (error) {
-      console.error('screenshot failed', error);
-      flashScreenshotButton('failed');
-    }
-  } finally {
-    screenshotBusy = false;
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(await blob);
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    link.download = `${stem}_${stamp}.png`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 5000);
+    return 'saved as file';
   }
-};
+}
+
+// A button that copies a picture: its label says how it went for 2 s.
+// Busy is a flag, not .disabled: a disabled button would be in the picture.
+function pictureButton(button, render, stem) {
+  const label = button.textContent;
+  let busy = false;
+  button.onclick = async () => {
+    if (busy) return;
+    busy = true;
+    let outcome;
+    try {
+      outcome = await copyPng(render(), stem());
+    } catch (error) {
+      console.error('picture failed', error);
+      outcome = 'failed';
+    } finally {
+      busy = false;
+    }
+    button.textContent = outcome;
+    setTimeout(() => { button.textContent = label; }, 2000);
+  };
+}
+
+pictureButton(screenshotButton, renderViewport, () => 'dashboard');
+
+// a file name from what the box is called on screen
+const fileStem = (text) => (text || 'box').trim().replace(/[^\w.-]+/g, '_').slice(0, 60);
+function boxStem(content, device) {
+  const name = content.querySelector('.box-name')?.value;
+  return fileStem(name || device.label);
+}
 
 const openBoxes = new Map(); // device_id -> { element, cleanup }
 
@@ -286,6 +319,7 @@ function addBox(device) {
     <div class="grid-stack-item-content">
       <div class="box-header">
         <span class="box-title"></span>
+        <button class="box-capture" data-key="Shift+C" title="copy a picture of this box to the clipboard as PNG">capture</button>
         <button class="box-log" data-key="Shift+L" title="open log">log</button>
         <button class="box-window" data-key="Shift+W" title="open in its own window (to move it to another screen)">⧉</button>
         <button class="box-close" data-key="Shift+X" title="close device and remove box">✕</button>
@@ -296,6 +330,9 @@ function addBox(device) {
   element.querySelector('.box-title').after(nameField(device.device_id));
   element.querySelector('.box-log').onclick = () => openLogger();
   element.querySelector('.box-window').onclick = () => openSatellite(device, element);
+  const content = element.querySelector('.grid-stack-item-content');
+  pictureButton(element.querySelector('.box-capture'),
+                () => renderElement(content), () => boxStem(content, device));
 
   element.dataset.deviceId = device.device_id;
   document.querySelector('.grid-stack').appendChild(element);
@@ -376,6 +413,7 @@ async function runSatellite(deviceId) {
     <div class="grid-stack-item-content">
       <div class="box-header">
         <span class="box-title"></span>
+        <button class="box-capture" title="copy a picture of this box to the clipboard as PNG">capture</button>
         <button class="box-log" title="open log">log</button>
         <button class="box-close" title="close this window (the device stays open)">✕</button>
       </div>
@@ -385,6 +423,9 @@ async function runSatellite(deviceId) {
   try { boxNames = (await api('/api/layout')).names ?? {}; } catch { boxNames = {}; }
   holder.querySelector('.box-title').after(nameField(device.device_id));
   holder.querySelector('.box-log').onclick = () => openLogger();
+  const content = holder.querySelector('.grid-stack-item-content');
+  pictureButton(holder.querySelector('.box-capture'),
+                () => renderElement(content), () => boxStem(content, device));
   holder.querySelector('.box-close').onclick = () => window.close();
   const body = holder.querySelector('.box-body');
   const renderer = BOX_RENDERERS[device.type];

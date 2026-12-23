@@ -317,6 +317,7 @@ input[type="checkbox"] { accent-color: var(--amber); width: 13px; height: 13px; 
 .box-header .box-name:hover { border-color: var(--line); }
 .box-header .box-name:focus { border-color: var(--line); background: rgba(255, 255, 255, 0.04); outline: none; }
 .box-header .box-close,
+.box-header .box-capture,
 .box-header .box-log {
   border-color: transparent;
   background: none;
@@ -330,6 +331,7 @@ input[type="checkbox"] { accent-color: var(--amber); width: 13px; height: 13px; 
   background: rgba(224, 85, 85, 0.12);
   border-color: transparent;
 }
+.box-header .box-capture,
 .box-header .box-log {
   font-size: 11px;
   text-transform: uppercase;
@@ -348,6 +350,7 @@ input[type="checkbox"] { accent-color: var(--amber); width: 13px; height: 13px; 
   background: rgba(255, 255, 255, 0.06);
   border-color: transparent;
 }
+.box-header .box-capture:hover:not(:disabled),
 .box-header .box-log:hover:not(:disabled) {
   color: var(--text);
   background: rgba(255, 255, 255, 0.06);
