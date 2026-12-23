@@ -288,7 +288,9 @@ class ScopePeakSignals:
     """
 
     name = 'scope_peak'
-    HISTORY_S = 20.0
+    # of the monitor, for the period: two turns of the same kind take up to
+    # two periods (a 50 mHz scan: ~40 s), and the scope keeps ~70 s
+    HISTORY_S = 60.0
     MAX_CALIBRATION_S = 60.0     # the scope keeps ~70 s
     EXTEND_S = 0.25
 

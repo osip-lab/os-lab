@@ -83,7 +83,10 @@ SCOPE_BACKFILL_S = 60.0    # the scope rings hold ~70 s; fill a new row from the
 FRAME_SAMPLE_S = 0.1       # camera frames measured here: at most 10 per second
 PEAK_BLOCK_S = 1.0         # photodiode peak rows: samples per point
 PEAK_EXTEND_S = 0.25       # ... lengthened by this while too few usable peaks
-PEAK_HISTORY_S = 20.0      # of the scan monitor, for its period
+# of the scan monitor, for its period: the period needs two turns of the same
+# kind, so up to two periods - a 50 mHz scan (20 s) needs ~40 s. Nearly all
+# of the scope's 70 s ring, so scans down to ~33 mHz are seen.
+PEAK_HISTORY_S = 60.0
 PEAK_RETRY_S = 5.0         # a failed calibration is tried again after this
 MAX_POINTS = 200_000       # hard cap per row, whatever the window
 COLORS = ['#4e9ad6', '#e0a040', '#5cb85c', '#d9534f', '#b07cd8', '#46c1c1',
