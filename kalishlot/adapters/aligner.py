@@ -5,8 +5,9 @@ user describes an alignment as a table of signals with goals plus the
 controls it may move (alignment/recipe.py); the box runs it with
 alignment/loop.py's AlignmentLoop, in this process:
 - signals come from the open boxes through alignment/signals.py (so far the
-  cameras' centre of mass and the brightness of a blinking beam), measured
-  in-process, from frames taken after the move only;
+  cameras' centre of mass, the brightness of a blinking beam, and the scope's
+  fundamental-mode peaks on a photodiode), measured in-process, from data
+  taken after the move only;
 - controls are the SafeAxis objects of open motion-axes boxes, which the run
   claims (MotionAxesAdapter.claim): every safety rule binds the loop, the jog
   box refuses other moves meanwhile, and its E-STOP still stops everything.
@@ -35,9 +36,10 @@ axes"). The box shows the question as a banner, state 'asking'; the run holds,
 axes standing still, until answered: continue (checked / turned back by hand),
 continue without that axis, or stop. Stop and E-STOP work as always; nobody
 answering means it simply waits.
-Fields: delay_s (wait after a move before frames count), samples (CoM results per
-camera per measurement), frames_s (the brightness signal's window per measurement:
-its brightest frame counts, so cover at least one blink), max_evaluations, on_abort, reuse_jacobian (start from the
+Fields: delay_s (wait after a move before data count), samples ("CoM samples": CoM
+results per camera per measurement), frames_s ("window": the peak signals' window per
+measurement - the brightest frame of it counts, so cover at least one blink; for the
+scope, the median fundamental peak of it), max_evaluations, on_abort, reuse_jacobian (start from the
 partial-derivatives matrix the previous tracking run ended with instead of probing;
 it is kept with the box's settings, so it survives a restart).
 A result reports the steps (travel) each control used in that run.
@@ -60,7 +62,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # kalishlot/: alignment, motion
 from alignment import recipe  # noqa: E402
 from alignment.loop import AlignmentLoop  # noqa: E402
-from alignment.signals import ComSignals, PeakSignals, SignalSet, resolve_value  # noqa: E402
+from alignment.signals import (ComSignals, PeakSignals, ScopePeakSignals, SignalSet,  # noqa: E402
+                               resolve_value)
 
 from .base import DeviceAdapter  # noqa: E402
 
@@ -225,7 +228,7 @@ class AlignerAdapter(DeviceAdapter):
         f = dict(DEFAULT_FIELDS, **(self.setup.get('fields') or {}))
         f['delay_s'] = max(float(f['delay_s']), 0.0)
         f['samples'] = max(int(f['samples']), 1)
-        f['frames_s'] = min(max(float(f['frames_s']), 0.05), 5.0)
+        f['frames_s'] = min(max(float(f['frames_s']), 0.05), 10.0)
         f['max_evaluations'] = max(int(f['max_evaluations']), 1)
         f['reuse_jacobian'] = bool(f.get('reuse_jacobian'))
         if f['on_abort'] not in ON_ABORT:
@@ -234,7 +237,8 @@ class AlignerAdapter(DeviceAdapter):
 
     def _signal_set(self, fields):
         return SignalSet(self._devices, [ComSignals(samples=fields['samples']),
-                                         PeakSignals(window_s=fields['frames_s'])])
+                                         PeakSignals(window_s=fields['frames_s']),
+                                         ScopePeakSignals(window_s=fields['frames_s'])])
 
     def _level(self):
         levels = self.setup.get('levels') or []

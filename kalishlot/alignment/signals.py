@@ -18,6 +18,9 @@ Providers so far:
                   percentile pixel value of the brightest frame in a window of
                   window_s (counts). For maximizing coupling by the
                   transmitted beam, which only shows in some frames
+    ScopePeakSignals  photodiode on the scope: the fundamental mode's peak
+                  height during the laser scan (V), optionally normalized for
+                  where in the scan each peak falls (alignment/scope_peaks.py)
 Later: the live measurement's metrics (intensity, ellipticity, splitting,
 via adapters/live_measure.py) and spectrum signals. Add a provider class and
 list it in PROVIDERS; the aligner box offers its signals by itself.
@@ -32,7 +35,10 @@ import statistics
 import threading
 import time
 
+import numpy as np
+
 from adapters.frame_stats import percentile, quantile_subsample
+from alignment import scope_peaks
 from alignment.metrics import CaptureMetrics, Metric
 from alignment.targets import find_marker
 
@@ -257,7 +263,209 @@ class PeakSignals:
         return out
 
 
-PROVIDERS = (ComSignals, PeakSignals)
+class ScopePeakSignals:
+    """Fundamental-mode peak height on a photodiode, per enabled channel of
+    an open scope (an adapter with a streaming `scope`: picoscope).
+
+    Ids, for photodiode channel D and scan monitor channel B:
+        <scope>/fund_D_by_B  median fundamental peak height in the window (V),
+                             each peak normalized for where in the scan it
+                             falls, peaks at the scan's stalls left out
+        <scope>/fund_D       the same without the monitor: not normalized
+                             (stalls only from wide gaps inside the window)
+    The peak finding, normalization and why: alignment/scope_peaks.py.
+
+    prepare() calibrates each normalized signal: it reads the scan's period
+    off the last HISTORY_S of the monitor, then records CALIBRATION_PERIODS
+    periods (10 s at a 3.3 s scan) - at the coupling the run starts from, which
+    should be close to good: the highest peaks must be the fundamental's. A
+    run (or dry run) therefore starts that much later.
+    measure() takes window_s of samples acquired after `since` from the
+    scope's stream (the box's play/pause does not matter). A window holding
+    fewer than MIN_PEAKS usable peaks (it fell into a stall) is lengthened by
+    EXTEND_S at a time, by at most a scan period. A clipped photodiode
+    channel is invalid: a clipped peak cannot get higher.
+    """
+
+    name = 'scope_peak'
+    HISTORY_S = 20.0
+    MAX_CALIBRATION_S = 60.0     # the scope keeps ~70 s
+    EXTEND_S = 0.25
+
+    def __init__(self, window_s=1.0, timeout_s=5.0):
+        self.window_s = float(window_s)
+        self.timeout_s = float(timeout_s)
+        self.profiles = {}       # (device_id, channel, ref) -> scope_peaks.ScanProfile
+
+    @staticmethod
+    def _is_scope(adapter):
+        scope = getattr(adapter, 'scope', None)
+        return scope is not None and hasattr(scope, 'read_span') \
+            and hasattr(scope, 'sample_at_host_time')
+
+    @staticmethod
+    def _enabled(adapter):
+        return [n for n, c in adapter.scope.channels.items() if c.get('enabled')]
+
+    @staticmethod
+    def parse(quantity):
+        """'fund_D' -> ('D', None); 'fund_D_by_B' -> ('D', 'B'); else None."""
+        if not quantity.startswith('fund_'):
+            return None
+        channel, _, ref = quantity[5:].partition('_by_')
+        return (channel, ref or None) if channel else None
+
+    def available(self, devices):
+        out = []
+        for device_id, adapter in devices.items():
+            if not self._is_scope(adapter):
+                continue
+            enabled = self._enabled(adapter)
+            for ch in enabled:
+                for ref in [r for r in enabled if r != ch] + [None]:
+                    label = (f'scope {ch} fundamental peaks, scan on {ref}' if ref else
+                             f'scope {ch} fundamental peaks (not normalized)')
+                    out.append({'id': f'{device_id}/fund_{ch}' + (f'_by_{ref}' if ref else ''),
+                                'device_id': device_id, 'unit': 'V', 'label': label})
+        return out
+
+    def owns(self, signal_id, devices):
+        device_id, quantity = split_id(signal_id)
+        return self.parse(quantity) is not None and self._is_scope(devices.get(device_id))
+
+    # ---------------------------------------------------------------- data
+    @staticmethod
+    def _read(scope, channels, first, stop, timeout, generation):
+        """{channel: volts} of absolute samples first..stop-1, waiting for
+        them; or a reason (str)."""
+        deadline = time.time() + timeout
+        while True:
+            if scope.stream_generation != generation:
+                return 'the scope restarted its stream (a setting changed)'
+            written = [scope.samples_written(c) for c in channels]
+            if any(w is None for w in written):
+                return 'channel not streaming (switched off?)'
+            if min(written) >= stop:
+                break
+            if time.time() > deadline:
+                return 'the scope stopped delivering samples'
+            time.sleep(0.02)
+        out = {}
+        for c in channels:
+            adc = scope.read_span(c, max(first, 0), stop)
+            if adc is None or len(adc) != stop - max(first, 0):
+                return 'samples no longer in the scope\'s buffer'
+            out[c] = scope.to_volts(c, adc)
+        return out
+
+    @staticmethod
+    def _clipped(scope, channel, volts):
+        return bool(len(volts)) and \
+            float(np.abs(volts).max()) >= 0.999 * scope.channels[channel]['range_v']
+
+    def prepare(self, ids, devices):
+        for i in ids:
+            device_id, quantity = split_id(i)
+            channel, ref = self.parse(quantity)
+            adapter = devices.get(device_id)
+            if adapter is None:
+                raise RuntimeError(f'scope {device_id} is not open')
+            enabled = self._enabled(adapter)
+            for c in (channel, ref):
+                if c is not None and c not in enabled:
+                    raise RuntimeError(f'scope channel {c} is off')
+            if ref is None or (device_id, channel, ref) in self.profiles:
+                continue
+            profile = self._calibrate(adapter.scope, channel, ref)
+            if isinstance(profile, str):
+                raise RuntimeError(f'{i}: calibrating the scan normalization failed: {profile}')
+            self.profiles[(device_id, channel, ref)] = profile
+
+    def _calibrate(self, scope, channel, ref):
+        rate = scope.sample_rate_hz
+        generation = scope.stream_generation
+        written = scope.samples_written(ref)
+        if written is None:
+            return f'channel {ref} not streaming'
+        history = scope.read_span(ref, max(written - int(self.HISTORY_S * rate), 0), written)
+        if history is None or len(history) < rate:
+            return 'too little of the scan monitor recorded yet'
+        period = scope_peaks.scan_period(scope.to_volts(ref, history), 1.0 / rate)
+        if period is None:
+            return f'no scan seen on channel {ref} in the last {self.HISTORY_S:g} s (is the scan on?)'
+        seconds = min(max(scope_peaks.CALIBRATION_PERIODS * period, self.window_s),
+                      self.MAX_CALIBRATION_S)
+        start = scope.samples_written(channel)
+        data = self._read(scope, (channel, ref), start, start + int(seconds * rate),
+                          seconds + self.timeout_s, generation)
+        if isinstance(data, str):
+            return data
+        if self._clipped(scope, channel, data[channel]):
+            return f'channel {channel} clipped - raise its range'
+        return scope_peaks.ScanProfile.calibrate(data[channel], data[ref], 1.0 / rate,
+                                                 period_s=period)
+
+    def measure(self, ids, devices, since):
+        out = {}
+        by_scope = {}
+        for i in ids:
+            device_id, quantity = split_id(i)
+            by_scope.setdefault(device_id, []).append((i, *self.parse(quantity)))
+        for device_id, wanted in by_scope.items():
+            adapter = devices.get(device_id)
+            if adapter is None:
+                out.update({i: Metric(i, reason='scope closed') for i, _, _ in wanted})
+                continue
+            out.update(self._measure_scope(device_id, adapter.scope, wanted, since))
+        return out
+
+    def _measure_scope(self, device_id, scope, wanted, since):
+        rate = scope.sample_rate_hz
+        dt = 1.0 / rate
+        generation = scope.stream_generation
+        channels = sorted({c for _, ch, ref in wanted for c in (ch, ref) if c})
+        periods = [p.period_s for (d, _, _), p in self.profiles.items()
+                   if d == device_id and p.period_s]
+        most = self.window_s + (max(periods) if periods else self.window_s)
+        margin = int(round(scope_peaks.margin_s() * rate))
+        time.sleep(max(since - time.time(), 0.0))     # sample_at_host_time needs data from then
+        first = scope.sample_at_host_time(since)
+        if first is None:
+            return {i: Metric(i, reason='no data from the scope yet') for i, _, _ in wanted}
+        first = int(first) + 1
+        seconds = self.window_s
+        pending = list(wanted)
+        out = {}
+        while pending:
+            data = self._read(scope, channels, first - margin,
+                              first + int(round(seconds * rate)) + margin,
+                              seconds + self.timeout_s, generation)
+            if isinstance(data, str):
+                out.update({i: Metric(i, reason=data) for i, _, _ in pending})
+                break
+            short = []
+            for i, channel, ref in pending:
+                volts = data[channel]
+                if self._clipped(scope, channel, volts):
+                    out[i] = Metric(i, reason=f'channel {channel} clipped - raise its range')
+                    continue
+                profile = self.profiles.get((device_id, channel, ref)) if ref else None
+                if ref and profile is None:
+                    out[i] = Metric(i, reason='not calibrated (prepare first)')
+                    continue
+                value, spread, count, reason = scope_peaks.measure_peaks(
+                    volts, dt, data.get(ref), profile, margin=margin)
+                if reason and count < scope_peaks.MIN_PEAKS and seconds + 1e-9 < most:
+                    short.append((i, channel, ref))
+                    continue
+                out[i] = (Metric(i, n=count, reason=reason) if reason else
+                          Metric(i, value=value, spread=spread, n=count, valid=True))
+            pending = short
+            seconds = min(seconds + self.EXTEND_S, most)
+        return out
+
+
+PROVIDERS = (ComSignals, PeakSignals, ScopePeakSignals)
 
 
 class SignalSet:

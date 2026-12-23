@@ -917,8 +917,20 @@ The GUI for the loop: `adapters/aligner.py` + `static/boxes/aligner.js`, a virtu
   `ComMeasure`) and `PeakSignals` (2026-12-17: every open camera's `p99_peak`, the 99th percentile
   pixel value of the brightest frame in a window of `frames_s`, for maximizing coupling by the
   blinking transmitted beam; per frame then the highest, because pooled over frames the blinks are
-  diluted by the dark frames; the beam must cover >1% of the frame, so crop to it). A new kind of
-  signal = a provider class listed in `PROVIDERS`.
+  diluted by the dark frames; the beam must cover >1% of the frame, so crop to it) and
+  `ScopePeakSignals` (2026-12-23: the transmission photodiode on the PicoScope, `fund_<ch>_by_<ref>`
+  per pair of enabled channels, e.g. `fund_D_by_B`: the median height of the fundamental mode's peaks
+  in the window - the highest peaks, assuming near-good coupling; not the trace's mean, which also
+  rises with coupling into higher-order modes. Each peak is divided by a profile of peak height
+  against where in the scan it falls (the monitor's voltage on `<ref>` and its direction), because
+  mode hops make some parts of the scan consistently lower (lab data: 0.36 V vs 0.48 V). Peaks where
+  the laser frequency stalls - it lags the temperature drive and reverses ~0.65-1.1 s after the
+  monitor's turn - are left out; the stalls are found as wide gaps between fundamental peaks. The
+  profile and the stalls are learned at the start of each run or dry run from 3 scan periods (~10 s)
+  of recording at the coupling the run starts from. On the lab recordings: 1 s window 7% -> 2%
+  scatter, 3 s 1.8% -> ~1%. `fund_<ch>` is the same without normalization. Needs >= 3 samples per
+  peak width (10 kS/s gives ~8.5) and an unclipped photodiode channel; else invalid with the reason.
+  Details: `alignment/scope_peaks.py`). A new kind of signal = a provider class listed in `PROVIDERS`.
 - **Axes stay owned by their motion box.** A run claims the boxes of its controls
   (`MotionAxesAdapter.claim`): the jog box refuses other moves and shows "in use by aligner"; E-STOP
   always works and ends the run at the next measurement. A run does not start with E-stopped controls
@@ -926,13 +938,16 @@ The GUI for the loop: `adapters/aligner.py` + `static/boxes/aligner.js`, a virtu
 - Dry run (measure once, per-row miss, nothing moves), Start / Pause (before the next measurement) /
   Resume / Stop (then return to best, to start, or stay). "↶ before last run" (2026-12-17) moves the last
   run's controls back to where they were before it started (kept with the box's settings); open-loop
-  Picomotors come back to the same count, which is close to, not exactly, the same place. Fields: delay, samples, frames (s), max evaluations. Per
+  Picomotors come back to the same count, which is close to, not exactly, the same place. Fields: delay, CoM
+  samples, window (s; the peak signals', `frames_s`, up to 10 s), max evaluations. Per
   evaluation the box shows the positions and per-row misses, a chart of the worst miss in units of
   tolerance, and the loop's log. Every run logs to `alignment/runs/<time>/evaluations.jsonl`. The setup
   persists with the box's settings.
 - Tests: `alignment/test_recipe.py`, `test_aligner.py` (fake cameras whose spots move with the
   simulated axes of a real motion-axes adapter: reached, pause/resume, stop returns to best, E-stop,
-  refusals, persistence).
+  refusals, persistence), `test_peak_signal.py` (a blinking camera), `test_scope_peak_signal.py`
+  (a fake scope streaming a lagged triangle scan with mode hops and stalls: profile, stalls, coupling
+  ratio, clipping, a stall-length window lengthened, an aligner run maximizing the fundamental).
 
 ### Not done yet
 - **Nested loop**: a symmetry metric that works in the
