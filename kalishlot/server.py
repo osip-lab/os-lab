@@ -516,13 +516,18 @@ def get_device_types():
 
 @app.get('/api/device-types/{type_name}/available')
 def get_available(type_name: str):
+    """What can still be added: a device already open (it has its box) or on
+    loan to a script is left out, since one address is one device."""
     cls = DEVICE_TYPES.get(type_name)
     if cls is None:
         raise HTTPException(status_code=404, detail=f'unknown device type {type_name!r}')
     try:
-        return cls.list_available()
+        found = cls.list_available()
     except Exception as error:
         raise HTTPException(status_code=500, detail=str(error))
+    with devices_lock:
+        taken = set(devices) | set(loans)
+    return [d for d in found if f'{type_name}:{d["address"]}' not in taken]
 
 
 class OpenRequest(BaseModel):

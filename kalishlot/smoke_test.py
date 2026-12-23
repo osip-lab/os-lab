@@ -1226,6 +1226,11 @@ def main():
         assert again['existing'] is True
         print('reopen attaches to existing device ok')
 
+        left = api('/api/device-types/dummy_camera/available')
+        assert [d['address'] for d in left] == \
+            [d['address'] for d in available[1:]], left
+        print('an open device is no longer offered to add ok')
+
         # Start from the whole sensor. The ROI is persisted like any other
         # setting, so a run that died before its clean-up would otherwise
         # hand the next run a cropped camera — and the fit checks below
