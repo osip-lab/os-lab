@@ -303,6 +303,8 @@ appended automatically, and `?` lists it. A button, checkbox, radio or
   `data-row-toggle` (Space), `data-row-rename` (F2/Enter) and
   `data-row-delete` (Delete twice). Keys inside the zone only work after
   entering it. The camera's marker list is the example.
+- `B` is taken page-wide (`registerGlobalKey` in `app.js`): it records the aligner's current state from
+  whatever box is focused, satellite windows included.
 - So far only the camera box has fixed keys; the other boxes rely on pick mode.
 
 ## A box that is not a device: the synced video + scope pipeline

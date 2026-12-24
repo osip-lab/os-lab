@@ -43,6 +43,16 @@ initLogger();
 initKeyboard();
 registerGlobalKey('Shift+L', 'open / close the log', toggleLogger);
 document.getElementById('keys-help').onclick = toggleHelp;
+// works whatever box is focused, satellite windows included: during a grid scan
+// the signal being watched is usually in another box than the aligner
+registerGlobalKey('B', 'aligner: record where the controls are now', async () => {
+  try {
+    const { state } = await sendCommand('aligner:main', 'record_state');
+    toast(`state ${state.id} recorded`);
+  } catch (error) {
+    toast(`no state recorded: ${error.message}`, true);
+  }
+});
 
 // ------------------------------------------------------------------ layout
 // Where each box sat, kept by the server (layout.json) so the next session
@@ -237,6 +247,16 @@ export function sendCommand(deviceId, name, args = {}) {
     method: 'POST',
     body: JSON.stringify({ name, args }),
   });
+}
+
+// A short note over the page, for an action whose own box may be out of sight.
+function toast(text, warn = false) {
+  document.querySelector('.toast')?.remove();
+  const note = document.createElement('div');
+  note.className = 'toast' + (warn ? ' warn' : '');
+  note.textContent = text;
+  document.body.appendChild(note);
+  setTimeout(() => note.remove(), warn ? 5000 : 1800);
 }
 
 // ------------------------------------------------------------------- modal

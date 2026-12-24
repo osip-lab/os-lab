@@ -53,6 +53,20 @@ export function createAlignerBox(device, container, sendCommand) {
       </div>
     </div>
     <div class="al-levels"></div>
+    <fieldset class="al-level al-grid-scan">
+      <legend>manual grid scan</legend>
+      <div class="toolbar">
+        <button class="al-grid-start" title="step the ticked controls through every combination of n positions each, around where they stand now, spaced by the steps set in the controls section. Every state is logged with the measured signals (goals play no part). Pause / Stop hold at the current point; the controls stay where the scan ends.">Start grid</button>
+        <label class="field" title="positions per control, one step apart (a natural number)">n steps
+          <input class="al-grid-n" type="number" step="1" min="1"></label>
+        <span class="unit al-grid-info"></span>
+      </div>
+      <div class="toolbar">
+        <button class="al-record" title="keep where the controls are right now. The B key does it from any box and any window of the dashboard (not while typing in a field)">Record state (B)</button>
+        <button class="al-clear-states" title="forget every recorded state">clear all</button>
+      </div>
+      <div class="al-states"></div>
+    </fieldset>
     <div class="toolbar">
       <button class="al-add-level" disabled title="a nested inner alignment: coming">+ alignment (nested: coming)</button>
     </div>
@@ -77,7 +91,9 @@ export function createAlignerBox(device, container, sendCommand) {
   let jacobian = device.jacobian ?? null;
   let question = device.question ?? null;
   let beforeRun = device.before_run ?? null;
-  const pushSetup = () => send('set_setup', { setup }).catch(() => {});
+  let states = device.states ?? [];
+  let pushed = Promise.resolve();   // the last edit on its way to the server
+  const pushSetup = () => { pushed = send('set_setup', { setup }).catch(() => {}); showGridInfo(); };
 
   function showJacobian() {
     const info = $('.al-jac-info');
@@ -134,10 +150,69 @@ export function createAlignerBox(device, container, sendCommand) {
     input.addEventListener('blur', commit);
   }
 
+  // --------------------------------------------------- manual grid scan
+  // n^controls points around the current state (alignment/grid.py)
+  const gridN = $('.al-grid-n');
+  const commitGridN = () => {
+    const v = Number(gridN.value);
+    if (Number.isInteger(v) && v >= 1) {
+      if (v !== setup.fields.grid_n) { setup.fields.grid_n = v; pushSetup(); }
+    } else {
+      gridN.value = setup.fields.grid_n ?? 3;
+      status.textContent = 'n steps must be a natural number (1, 2, 3, ...)';
+    }
+  };
+  // Enter leaves the field, so that B records instead of typing into it
+  gridN.addEventListener('keydown', (e) => { if (e.key === 'Enter') gridN.blur(); });
+  gridN.addEventListener('blur', commitGridN);
+  // the click's blur may have just sent an edit: start after it has arrived
+  $('.al-grid-start').onclick = () => pushed.then(() => send('start_grid')).catch(() => {});
+  $('.al-record').onclick = () => send('record_state').catch(() => {});
+  $('.al-clear-states').onclick = () => {
+    if (confirm(`Forget all ${states.length} recorded states?`)) send('delete_state').catch(() => {});
+  };
+
+  function showGridInfo() {
+    const n = setup.fields.grid_n ?? 3;
+    const open = Object.fromEntries((catalog?.controls ?? []).map((c) => [c.axis, c]));
+    const moving = (setup.levels[0]?.controls ?? []).filter((c) => !open[c.axis]?.frozen);
+    $('.al-grid-info').textContent = moving.length
+      ? `${n}^${moving.length} = ${(n ** moving.length).toLocaleString('en')} points around the current state`
+      : 'tick the controls to scan above';
+  }
+
+  const positionsText = (positions) => Object.entries(positions)
+    .map(([n, v]) => `${n} ${fmt(v, 6)}`).join(', ');
+  const valuesText = (rows) => rows.map((r) => r.value !== null ? fmt(r.value, 4) : 'invalid').join(' ');
+
+  function showStates() {
+    const el = $('.al-states');
+    $('.al-clear-states').disabled = !states.length;
+    if (!states.length) { el.innerHTML = ''; return; }
+    el.innerHTML = `<table class="al-rows al-readout"><thead><tr><th>state</th><th>time</th><th>controls</th>
+        <th title="the aligner's own signals measured there, if any">signal</th><th></th></tr></thead><tbody></tbody></table>`;
+    for (const s of [...states].reverse()) {
+      const tr = document.createElement('tr');
+      tr.innerHTML = `<td>${s.id}${s.index ? ` <span class="unit">#${s.index}</span>` : ''}</td>
+        <td>${new Date(s.time * 1000).toLocaleTimeString()}</td>
+        <td>${esc(positionsText(s.positions))}</td>
+        <td>${s.rows?.length ? esc(valuesText(s.rows)) : '—'}</td>
+        <td class="al-actions"><button class="al-go" title="move the controls to this state. Open-loop axes (Picomotors) come back to the same count, not exactly the same place.">Go</button>
+          <button class="al-forget" title="forget this state">✕</button></td>`;
+      tr.querySelector('.al-go').disabled = state !== 'idle';
+      tr.querySelector('.al-go').onclick = () => send('go_to_state', { id: s.id }).catch(() => {});
+      tr.querySelector('.al-forget').onclick = () => send('delete_state', { id: s.id }).catch(() => {});
+      el.querySelector('tbody').appendChild(tr);
+    }
+  }
+  const stateLine = (s) => `>>> state ${s.id} recorded${s.index ? ` at #${s.index}` : ''}: ${positionsText(s.positions)}`;
+
   function showFields() {
     for (const input of container.querySelectorAll('.al-f')) input.value = setup.fields[input.dataset.f];
     $('.al-onabort').value = setup.fields.on_abort ?? 'best';
     $('.al-reuse').checked = !!setup.fields.reuse_jacobian;
+    gridN.value = setup.fields.grid_n ?? 3;
+    showGridInfo();
     showJacobian();
   }
 
@@ -154,6 +229,9 @@ export function createAlignerBox(device, container, sendCommand) {
     container.querySelector('.al-levels').classList.toggle('is-disabled', !idle);
     for (const input of container.querySelectorAll('.al-f')) input.disabled = !idle;
     $('.al-reuse').disabled = !idle;
+    $('.al-grid-start').disabled = !idle;
+    gridN.disabled = !idle;
+    for (const go of container.querySelectorAll('.al-go')) go.disabled = !idle;
     showBeforeRun();
   }
 
@@ -309,6 +387,7 @@ export function createAlignerBox(device, container, sendCommand) {
   // (log scale; at or below the dashed line = within tolerance). A level that
   // optimizes instead plots the optimized signal (linear).
   function chartValue(ev) {
+    if (ev.kind === 'grid') return ev.rows[0]?.value ?? null;
     const goto = ev.rows.filter((r) => r.goal === 'goto');
     if (goto.length) {
       const tols = Object.fromEntries((setup.levels[0]?.rows ?? []).map((r) => [r.signal, r.tolerance]));
@@ -323,7 +402,8 @@ export function createAlignerBox(device, container, sendCommand) {
     const el = container.querySelector('.al-chart');
     const pts = history.map((ev) => ({ i: ev.index, v: chartValue(ev) })).filter((p) => p.v !== null && isFinite(p.v));
     if (pts.length < 1) { el.innerHTML = ''; return; }
-    const isLog = history[0].rows.some((r) => r.goal === 'goto');
+    const isGrid = history[0].kind === 'grid';
+    const isLog = !isGrid && history[0].rows.some((r) => r.goal === 'goto');
     const W = 460, H = 150, L = 44, R = 10, T = 22, B = 24;
     const xs = pts.map((p) => p.i);
     const x0 = Math.min(...xs), x1 = Math.max(x0 + 1, ...xs);
@@ -343,13 +423,14 @@ export function createAlignerBox(device, container, sendCommand) {
     const path = pts.map((p, k) => `${k ? 'L' : 'M'}${tx(p.i).toFixed(1)},${ty(p.v).toFixed(1)}`).join('');
     el.innerHTML = `
       <svg viewBox="0 0 ${W} ${H}" class="al-svg" role="img" aria-label="alignment progress per measurement">
-        <text x="${L}" y="13" class="al-ct">${isLog ? 'worst miss / tolerance per measurement' : 'optimized signal per measurement'}</text>
+        <text x="${L}" y="13" class="al-ct">${isGrid ? `${esc(labelOf(history[0].rows[0].signal))} per grid point`
+    : isLog ? 'worst miss / tolerance per measurement' : 'optimized signal per measurement'}</text>
         ${ticks.map((t) => `<line x1="${L}" x2="${W - R}" y1="${ty(t)}" y2="${ty(t)}" class="al-grid"/>
           <text x="${L - 6}" y="${ty(t) + 3}" class="al-tick" text-anchor="end">${fmt(t, 3)}</text>`).join('')}
         ${isLog ? `<line x1="${L}" x2="${W - R}" y1="${ty(1)}" y2="${ty(1)}" class="al-tolline"/>` : ''}
         <text x="${W - R}" y="${H - 6}" class="al-tick" text-anchor="end">measurement</text>
         <path d="${path}" class="al-line"/>
-        ${pts.map((p) => `<circle cx="${tx(p.i)}" cy="${ty(p.v)}" r="4" class="al-dot"/>`).join('')}
+        ${pts.length > 300 ? '' : pts.map((p) => `<circle cx="${tx(p.i)}" cy="${ty(p.v)}" r="4" class="al-dot"/>`).join('')}
         <g class="al-hover" visibility="hidden"><line class="al-cross" y1="${T}" y2="${H - B}"/>
           <rect class="al-tip-bg" rx="4" height="18"/><text class="al-tip"></text></g>
         <rect x="${L}" y="${T}" width="${W - L - R}" height="${H - T - B}" fill="transparent" class="al-hit"/>
@@ -373,44 +454,64 @@ export function createAlignerBox(device, container, sendCommand) {
     el.querySelector('.al-hit').onmouseleave = () => hover.setAttribute('visibility', 'hidden');
   }
 
+  // a grid scan's log is read afterwards, so it keeps thousands of points
+  // (all of them are in the run's evaluations.jsonl)
   function log(line) {
     logLines.push(line);
-    if (logLines.length > 200) logLines.shift();
+    if (logLines.length > 5000) logLines.shift();
+    showLog();
+  }
+
+  function showLog() {
     const pre = container.querySelector('.al-log');
     pre.textContent = logLines.join('\n');
     pre.scrollTop = pre.scrollHeight;
   }
 
-  function logEvaluation(ev) {
+  function evaluationLine(ev) {
     const pos = Object.values(ev.positions).map((v) => fmt(v, 6)).join(' ');
     const misses = ev.rows.map((r) => r.miss !== null ? (r.miss >= 0 ? '+' : '') + fmt(r.miss, 3)
       : r.value !== null ? fmt(r.value, 4) : 'invalid').join(' ');
-    log(`#${String(ev.index).padStart(3)} [${pos}]  ${misses}`);
+    return `#${String(ev.index).padStart(3)} [${pos}]  ${misses}`;
+  }
+
+  // the log of the run so far, for a box that attaches during or after it
+  function rebuildLog() {
+    logLines.length = 0;
+    if (!history.length) return;
+    const marks = states.filter((s) => s.time >= history[0].time)
+      .map((s) => ({ time: s.time, line: stateLine(s) }));
+    logLines.push(...[...history.map((ev) => ({ time: ev.time, line: evaluationLine(ev) })), ...marks]
+      .sort((a, b) => a.time - b.time).map((e) => e.line));
+    showLog();
   }
 
   // ------------------------------------------------------------- stream
   function showAll() {
-    showFields(); showState(); showQuestion(); renderLevels();
+    showFields(); showState(); showQuestion(); renderLevels(); showStates();
     showReport(state === 'idle' ? 'last result' : 'latest measurement');
     renderChart();
   }
-  history.forEach(logEvaluation);
+  rebuildLog();
   showAll();
 
   const stream = connectDeviceStream({
     deviceId: device.device_id,
     status,
     onEvent(event) {
-      if (event.type === 'status') { state = event.state; showState(); if (state === 'running' && !history.length) logLines.length = 0; }
+      if (event.type === 'status') {
+        if (state === 'idle' && event.state === 'running') { history = []; logLines.length = 0; }   // a new run
+        state = event.state; showState();
+      }
       else if (event.type === 'evaluation') {
-        if (event.index === 1) { history = []; logLines.length = 0; }
-        history.push(event); logEvaluation(event);
+        history.push(event); log(evaluationLine(event));
         lastRows = event.rows; showReport('latest measurement'); renderChart();
       } else if (event.type === 'log') log(event.line);
       else if (event.type === 'result') {
         lastRows = event.rows; showReport('last result');
         const s = event.summary ?? {};
         log(event.error ? `ended: ${event.error}`
+          : s.grid ? `grid scan ${s.end_reason}: ${s.points} of ${s.total} points, ${fmt(s.seconds, 3)} s; the controls stay where they are`
           : `${s.target_reached ? 'TARGET REACHED' : `target not reached (${s.end_reason || 'budget'})`}`
             + `${s.aborted ? ' (stopped)' : ''}: ${s.evaluations} measurements, ${fmt(s.seconds, 3)} s`
             + (s.tracked ? ' · open-loop axes tracked: they stay where they are' : '')
@@ -425,10 +526,15 @@ export function createAlignerBox(device, container, sendCommand) {
           setup = structuredClone(event.setup); showFields(); renderLevels();
         }
       }
-      else if (event.type === 'catalog') { catalog = event.catalog; renderLevels(); }
+      else if (event.type === 'catalog') { catalog = event.catalog; renderLevels(); showGridInfo(); }
       else if (event.type === 'dry_run') { lastRows = event.rows; showReport('dry run'); }
       else if (event.type === 'jacobian') { jacobian = event.jacobian; showJacobian(); }
       else if (event.type === 'question') { question = event.question; showQuestion(); }
+      else if (event.type === 'states') {
+        states = event.states; showStates();
+        const added = states.find((s) => s.id === event.new);
+        if (added) log(stateLine(added));
+      }
       else if (event.type === 'before_run') { beforeRun = event.before_run; showBeforeRun(); }
       else if (event.type === 'error') status.textContent = `error: ${event.message}`;
     },
@@ -438,7 +544,8 @@ export function createAlignerBox(device, container, sendCommand) {
       question = describe.question ?? null;
       beforeRun = describe.before_run ?? null;
       history = describe.history ?? []; lastRows = describe.result?.rows ?? lastRows;
-      logLines.length = 0; history.forEach(logEvaluation); showAll();
+      states = describe.states ?? [];
+      rebuildLog(); showAll();
     },
   });
 

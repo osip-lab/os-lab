@@ -976,6 +976,13 @@ select.clipped { border-color: var(--alert); color: var(--alert); }
           border-radius: 4px; padding: 4px 6px; max-height: 160px; overflow: auto; margin: 6px 0 2px; white-space: pre; }
 .al-log:empty { display: none; }
 
+.al-grid-scan .toolbar { margin: 2px 0; }
+.al-states .al-actions { text-align: right; white-space: nowrap; }
+.toast { position: fixed; right: 16px; bottom: 16px; z-index: 1000; padding: 8px 14px; font-size: 13px;
+         color: var(--text); background: var(--raised); border: 1px solid var(--run); border-radius: 4px;
+         pointer-events: none; }
+.toast.warn { border-color: var(--alert); }
+
 /* ------------------------------------------------------------ Analysis box */
 .an-rows { border-collapse: collapse; font-size: 12px; }
 .an-rows td { padding: 1px 4px; vertical-align: middle; white-space: nowrap; }

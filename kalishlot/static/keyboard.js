@@ -263,7 +263,11 @@ function onKeyDown(event) {
   }
 
   const global = globalActions.find((a) => a.spec === spec);
-  if (global) { global.run(); event.preventDefault(); return; }
+  if (global) {
+    if (!event.repeat) global.run();   // a held key acts once
+    event.preventDefault();
+    return;
+  }
 
   const box = currentBox();
   if (zone && zoneKey(spec)) { event.preventDefault(); return; }

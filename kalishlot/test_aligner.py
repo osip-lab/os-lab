@@ -398,6 +398,120 @@ def test_return_to_before_the_run():
                for e in drain(events))
 
 
+def grid_setup(n=3, axes=('p1', 'p2'), step=10.0, rows=None):
+    s = setup_rows()
+    s['levels'][0]['controls'] = [{'axis': a, 'step': step} for a in axes]
+    s['fields']['grid_n'] = n
+    if rows is not None:
+        s['levels'][0]['rows'] = rows
+    return s
+
+
+def test_grid_scan_visits_every_point_and_stays():
+    for n in (1, 3, 4):
+        aligner, motion, devices, _ = make_world()
+        motion.axes['p1'].move_to(100.0, who='test')
+        aligner.command('set_setup', {'setup': grid_setup(n)})
+        aligner.command('start_grid', {})
+        wait_idle(aligner)
+        assert not aligner.result['error'], aligner.result
+        seen = [(e['positions']['p1'], e['positions']['p2']) for e in aligner.history]
+        offsets = [10.0 * (i - n // 2) for i in range(n)]
+        assert len(seen) == n * n and set(seen) == {(100 + a, b) for a in offsets for b in offsets}, seen
+        assert all(abs(a[0] - b[0]) + abs(a[1] - b[1]) == 10 for a, b in zip(seen, seen[1:])), seen
+        assert all(r['value'] is not None for e in aligner.history for r in e['rows'])
+        assert (motion.axes['p1'].commanded, motion.axes['p2'].commanded) == seen[-1]
+        assert motion.axes['p3'].commanded == 0 and motion.owner is None
+        logs = max(LOGS.glob('*-grid/evaluations.jsonl'), key=lambda p: p.stat().st_mtime)
+        assert len(logs.read_text().splitlines()) >= n * n
+        aligner.command('return_to_start', {})
+        wait_idle(aligner)
+        assert motion.axes['p1'].commanded == 100 and motion.axes['p2'].commanded == 0
+
+
+def test_grid_scan_needs_no_measurable_signal():
+    gone = [{'signal': 'picoscope:gone/fund_D', 'goal': 'max', 'value': {}}]
+    for rows in ([], gone):
+        aligner, motion, devices, _ = make_world()
+        aligner.command('set_setup', {'setup': grid_setup(2, rows=rows)})
+        aligner.command('start_grid', {})
+        wait_idle(aligner)
+        assert not aligner.result['error'] and len(aligner.history) == 4, aligner.result
+        assert all(r['value'] is None and r['reason'] for e in aligner.history for r in e['rows'])
+
+
+def test_grid_scan_refusals_move_nothing():
+    aligner, motion, devices, _ = make_world()
+    for bad in (grid_setup(0), grid_setup(2.5), grid_setup(None), grid_setup(axes=()),
+                grid_setup(5, step=6000.0)):               # corners at +-12000: out of range
+        aligner.command('set_setup', {'setup': bad})
+        try:
+            aligner.command('start_grid', {})
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f'started {bad["fields"]}')
+        assert motion.owner is None and aligner.state == 'idle'
+    assert all(a.travel_used == 0 for a in motion.axes.values())
+
+
+def test_grid_pause_stop_and_recorded_states():
+    aligner, motion, devices, events = make_world(slow_s=0.05)
+    aligner.command('set_setup', {'setup': grid_setup(5)})
+    aligner.command('start_grid', {})
+    while len(aligner.history) < 4:
+        time.sleep(0.005)
+    aligner.command('pause', {})
+    time.sleep(0.3)                                # the measurement under way ends
+    here = {a: motion.axes[a].commanded for a in ('p1', 'p2')}
+    assert aligner.history[-1]['positions'] == here, 'paused: it moved on from the point'
+    state = aligner.command('record_state', {})['state']
+    assert state['positions'] == here and state['index'] == aligner.history[-1]['index']
+    assert state['rows'] == aligner.history[-1]['rows']
+    aligner.command('resume', {})
+    while {a: motion.axes[a].commanded for a in here} == here:
+        time.sleep(0.001)
+    second = aligner.command('record_state', {})['state']    # while its point is measured
+    while len(aligner.history) < 12:
+        time.sleep(0.005)
+    assert second['index'] is None                 # known once the measurement is done
+    got = aligner.states[1]
+    assert got['index'] == state['index'] + 1 and got['rows'], got
+    try:
+        aligner.command('go_to_state', {'id': 1})
+    except ValueError as e:
+        assert 'in progress' in str(e)
+    else:
+        raise AssertionError('moved to a state during a run')
+    aligner.command('stop', {'on_abort': 'best'})
+    wait_idle(aligner)
+    assert aligner.result['summary']['aborted'] and len(aligner.history) < 25
+    assert aligner.history[-1]['positions'] == {a: motion.axes[a].commanded for a in here}
+    other = AlignerAdapter('main')                 # recorded states survive a restart
+    other.restore_settings(aligner.settings_snapshot())
+    assert other.states == aligner.states and len(other.states) == 2
+    aligner.command('go_to_state', {'id': 1})
+    wait_idle(aligner)
+    assert {a: motion.axes[a].commanded for a in here} == here and motion.owner is None
+    idle = aligner.command('record_state', {})['state']      # with no run: also fine
+    assert idle['id'] == 3 and idle['positions'] == here
+    aligner.command('delete_state', {'id': 1})
+    assert [s['id'] for s in aligner.states] == [2, 3]
+    aligner.command('delete_state', {})
+    assert aligner.states == []
+
+
+def test_grid_estop_ends_it():
+    aligner, motion, devices, _ = make_world(slow_s=0.05)
+    aligner.command('set_setup', {'setup': grid_setup(5)})
+    aligner.command('start_grid', {})
+    while len(aligner.history) < 3:
+        time.sleep(0.005)
+    motion.command('estop', {})
+    wait_idle(aligner)
+    assert 'E-stop' in aligner.result['error'] and motion.owner is None, aligner.result
+
+
 def drain(queue):
     out = []
     while not queue.empty():

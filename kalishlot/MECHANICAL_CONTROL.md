@@ -945,6 +945,18 @@ The GUI for the loop: `adapters/aligner.py` + `static/boxes/aligner.js`, a virtu
   evaluation the box shows the positions and per-row misses, a chart of the worst miss in units of
   tolerance, and the loop's log. Every run logs to `alignment/runs/<time>/evaluations.jsonl`. The setup
   persists with the box's settings.
+- **Manual grid scan** (2026-12-24, `alignment/grid.py`): for when the coupling is too poor to optimize.
+  The ticked controls visit "n steps" positions each, in every combination (n^controls points), spaced by
+  their steps (blank = the axis's max step), centred on where they stand (offsets from -(n // 2) steps).
+  The order is a snake: one control moves one step between points. The rows' signals are measured and
+  logged at every point, but goals play no part, and a signal that cannot be measured does not end the
+  scan: the person usually watches another box. The **B key** (any box, any dashboard window) or "Record
+  state" keeps the commanded positions of that moment; each recorded state has a "Go" button, survives a
+  restart, and is appended to `alignment/runs/recorded_states.jsonl`. Pause and Stop stand still at the
+  current point, and the controls stay where the scan ends ("↶ before last run" returns to the centre).
+  Points are logged to `alignment/runs/<time>-grid/evaluations.jsonl`. The range of every point is
+  checked before the first move. Picomotors return to the same count, not exactly the same place, so
+  stopping at a good spot is more accurate than coming back to it.
 - Tests: `alignment/test_recipe.py`, `test_aligner.py` (fake cameras whose spots move with the
   simulated axes of a real motion-axes adapter: reached, pause/resume, stop returns to best, E-stop,
   refusals, persistence), `test_peak_signal.py` (a blinking camera), `test_scope_peak_signal.py`
