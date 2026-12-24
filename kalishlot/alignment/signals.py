@@ -283,7 +283,8 @@ class ScopePeakSignals:
     measure() takes window_s of samples acquired after `since` from the
     scope's stream (the box's play/pause does not matter). A window holding
     fewer than MIN_PEAKS usable peaks (it fell into a stall) is lengthened by
-    EXTEND_S at a time, by at most a scan period. A clipped photodiode
+    EXTEND_S at a time, by at most a scan period; with extend=False (the grid
+    scan, whose points should all take window_s) it is invalid instead. A clipped photodiode
     channel is invalid: a clipped peak cannot get higher.
     """
 
@@ -294,9 +295,10 @@ class ScopePeakSignals:
     MAX_CALIBRATION_S = 60.0     # the scope keeps ~70 s
     EXTEND_S = 0.25
 
-    def __init__(self, window_s=1.0, timeout_s=5.0):
+    def __init__(self, window_s=1.0, timeout_s=5.0, extend=True):
         self.window_s = float(window_s)
         self.timeout_s = float(timeout_s)
+        self.extend = bool(extend)
         self.profiles = {}       # (device_id, channel, ref) -> scope_peaks.ScanProfile
 
     @staticmethod
@@ -428,7 +430,9 @@ class ScopePeakSignals:
         channels = sorted({c for _, ch, ref in wanted for c in (ch, ref) if c})
         periods = [p.period_s for (d, _, _), p in self.profiles.items()
                    if d == device_id and p.period_s]
-        most = self.window_s + (max(periods) if periods else self.window_s)
+        most = self.window_s
+        if self.extend:
+            most += max(periods) if periods else self.window_s
         margin = int(round(scope_peaks.margin_s() * rate))
         time.sleep(max(since - time.time(), 0.0))     # sample_at_host_time needs data from then
         first = scope.sample_at_host_time(since)

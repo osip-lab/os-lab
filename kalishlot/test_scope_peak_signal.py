@@ -224,6 +224,20 @@ def test_provider_follows_the_coupling():
         ms = [short.measure([SIGNAL]).metrics[SIGNAL] for _ in range(8)]
         assert all(m.valid and m.n >= scope_peaks.MIN_PEAKS for m in ms), ms
 
+        # the grid scan's: never longer than its window, invalid instead
+        fixed = SignalSet(lambda: devices, [ScopePeakSignals(window_s=0.15, extend=False)])
+        fixed.providers[0].profiles = provider.profiles
+        found = []
+        for _ in range(12):
+            t0 = time.time()
+            found.append(fixed.measure([SIGNAL]).metrics[SIGNAL])
+            assert time.time() - t0 < 0.15 + scope_peaks.margin_s() + 0.2, time.time() - t0
+        assert not all(m.valid for m in found) and all(m.valid or m.reason for m in found), found
+        aligner = AlignerAdapter('main')
+        for extend in (True, False):
+            peaks = aligner._signal_set(aligner._fields(), extend=extend).providers[-1]
+            assert peaks.extend is extend
+
         # clipped photodiode
         level[0] = 1.0
         scope.scope.channels['D']['range_v'] = 0.2

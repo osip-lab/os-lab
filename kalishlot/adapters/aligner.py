@@ -263,10 +263,10 @@ class AlignerAdapter(DeviceAdapter):
             f['on_abort'] = 'best'
         return f
 
-    def _signal_set(self, fields):
+    def _signal_set(self, fields, extend=True):
         return SignalSet(self._devices, [ComSignals(samples=fields['samples']),
                                          PeakSignals(window_s=fields['frames_s']),
-                                         ScopePeakSignals(window_s=fields['frames_s'])])
+                                         ScopePeakSignals(window_s=fields['frames_s'], extend=extend)])
 
     def _level(self):
         levels = self.setup.get('levels') or []
@@ -590,7 +590,9 @@ class AlignerAdapter(DeviceAdapter):
             axes = {c['axis']: index[c['axis']][1].axes[c['axis']] for c in controls}
             steps = {c['axis']: float(c['step']) for c in controls if c.get('step')}
             boxes = {index[name][0]: index[name][1] for name in axes}
-            signals = LenientSignals(self._signal_set(fields))
+            # exactly the window asked for: with poor coupling most points have too few
+            # usable peaks, and each would otherwise take a scan period longer
+            signals = LenientSignals(self._signal_set(fields, extend=False))
             path = self.runs_dir / (time.strftime('%Y%m%d-%H%M%S') + '-grid') / 'evaluations.jsonl'
             claimed = []
             try:

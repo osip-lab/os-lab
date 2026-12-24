@@ -950,7 +950,9 @@ The GUI for the loop: `adapters/aligner.py` + `static/boxes/aligner.js`, a virtu
   their steps (blank = the axis's max step), centred on where they stand (offsets from -(n // 2) steps).
   The order is a snake: one control moves one step between points. The rows' signals are measured and
   logged at every point, but goals play no part, and a signal that cannot be measured does not end the
-  scan: the person usually watches another box. The **B key** (any box, any dashboard window) or "Record
+  scan: the person usually watches another box. The scope's peak window is not lengthened here when it
+  holds too few usable peaks (that made points take a scan period, 10 s, longer at poor coupling): such
+  a point is logged as invalid. The **B key** (any box, any dashboard window) or "Record
   state" keeps the commanded positions of that moment; each recorded state has a "Go" button, survives a
   restart, and is appended to `alignment/runs/recorded_states.jsonl`. Pause and Stop stand still at the
   current point, and the controls stay where the scan ends ("↶ before last run" returns to the centre).
