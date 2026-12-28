@@ -26,7 +26,10 @@
 // steering a spot onto a marker. 'cut' is the fraction of the peak height
 // above background below which pixels are ignored; 'CoM → marker' makes a
 // marker at the current centre (a target for the spot aligner). Next to the
-// centre: its standard deviation over the last 10 s, i.e. how much it moves.
+// centre: 'time std', the standard deviation of its position over the last 10 s
+// (how much it moves), and 'spatial std', the intensity-weighted standard
+// deviation of the spot along x and y (how wide it is; the dashed ellipse's
+// diameters are 4 of these).
 //
 // Returns a cleanup function that closes the socket.
 
@@ -599,8 +602,10 @@ export function createCameraBox(device, container, sendCommand) {
     ['time', 'fit', 's', 'aux time', 'fit'],
     ['comX', 'CoM x', 'px', 'aux com', 'com'],
     ['comY', 'CoM y', 'px', 'aux com', 'com'],
-    ['comStdX', 'std x (10 s)', 'px', 'aux', 'com'],
-    ['comStdY', 'std y (10 s)', 'px', 'aux', 'com'],
+    ['comStdX', 'time std x', 'px', 'aux', 'com'],
+    ['comStdY', 'time std y', 'px', 'aux', 'com'],
+    ['comWidthX', 'spatial std x', 'mm', 'aux', 'com'],
+    ['comWidthY', 'spatial std y', 'mm', 'aux', 'com'],
   ]) {
     const cell = document.createElement('div');
     cell.className = `cam-fit-cell ${kind}`;
@@ -621,6 +626,8 @@ export function createCameraBox(device, container, sendCommand) {
     cell.append(name, value);
     fitTable.append(cell);
     fitCells[key] = number;
+    if (key.startsWith('comStd')) cell.title = 'how much the centre moved: standard deviation of its position over the last 10 s';
+    if (key.startsWith('comWidth')) cell.title = 'how wide the spot is: intensity-weighted standard deviation of its shape (pixels above the cut). The dashed ellipse is 4 of these across';
   }
   const infoAux = document.createElement('span');
   infoAux.className = 'cam-info-aux';
@@ -661,6 +668,8 @@ export function createCameraBox(device, container, sendCommand) {
     fitCells.comY.textContent = showCom ? fixed(comResult.sensor_y, 2) : '—';
     fitCells.comStdX.textContent = showCom ? fixed(comResult.std_x, 3) : '—';
     fitCells.comStdY.textContent = showCom ? fixed(comResult.std_y, 3) : '—';
+    fitCells.comWidthX.textContent = showCom ? fixed(comResult.sigma_x * pixelMm, 3) : '—';
+    fitCells.comWidthY.textContent = showCom ? fixed(comResult.sigma_y * pixelMm, 3) : '—';
     if (!showFit) {
       for (const key of ['minor', 'major', 'ratio', 'x', 'y', 'angle', 'time']) {
         fitCells[key].textContent = '—';
@@ -681,7 +690,10 @@ export function createCameraBox(device, container, sendCommand) {
     }
     if (showCom) {
       summary.push(`CoM = (${fixed(comResult.sensor_x, 2)}, ${fixed(comResult.sensor_y, 2)}) sensor px, `
-        + `std (10 s) = (${fixed(comResult.std_x, 3)}, ${fixed(comResult.std_y, 3)}) px`);
+        + `time std = (${fixed(comResult.std_x, 3)}, ${fixed(comResult.std_y, 3)}) px`,
+        `spatial std = (${fixed(comResult.sigma_x * pixelMm, 3)}, ${fixed(comResult.sigma_y * pixelMm, 3)}) mm, `
+        + `ellipse diameters (4 std) = (${fixed(4 * comResult.sigma_x * pixelMm, 3)}, `
+        + `${fixed(4 * comResult.sigma_y * pixelMm, 3)}) mm`);
     }
 
     const parts = [];
