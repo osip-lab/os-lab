@@ -28,7 +28,9 @@ frame (or in the ROI: crop to the spot when there is other light).
 Validity: no spot (peak less than MIN_SNR noise std above the background),
 saturated (the raw maximum at full scale: the centre is still measured but
 the weights are clipped), clipped (light above the cut touches the frame
-edge: the centre is pulled inwards).
+edge: the centre is pulled inwards). With a cut of 0 faint light or a noise
+pixel at the edge is enough for 'clipped', so the flag is set but gives no
+warning (reason).
 
 Coordinates: x, y and sigma_x, sigma_y are pixels of the current frame (for
 drawing, like the fit); sensor_x, sensor_y are uncropped sensor pixels, the
@@ -59,7 +61,7 @@ import numpy as np
 
 from .camera_demand import Demand
 
-COM_DEFAULT_CUT = 0.2         # fraction of the peak height above background
+COM_DEFAULT_CUT = 0.0         # fraction of the peak height above background (0: the noise floor alone)
 COM_MAX_RATE_HZ = 30.0
 COM_EMIT_INTERVAL_S = 0.1     # 10 Hz to the browsers
 COM_HISTORY = 300             # results kept for com_samples (10 s at 30 Hz)
@@ -141,7 +143,7 @@ def center_of_mass(frame, cut_fraction=COM_DEFAULT_CUT, levels_max=None):
                      or (rows[0] > 0 and y0 == 0) or (rows[-1] > 0 and y1 == height)))
     if result['saturated']:
         result['reason'] = 'saturated'
-    elif result['clipped']:
+    elif result['clipped'] and cut_fraction > 0:
         result['reason'] = 'spot touches the frame edge'
     return result
 

@@ -63,7 +63,9 @@ def check_flags():
     r = center_of_mass(beam((400, 400), 200, 200, 10, amplitude=8000), levels_max=4095)
     assert r['valid'] and r['saturated'] and r['reason'] == 'saturated', r
     r = center_of_mass(beam((400, 400), 3, 200, 10))
-    assert r['valid'] and r['clipped'], r
+    assert r['valid'] and r['clipped'] and not r['reason'], r      # cut 0: no warning
+    r = center_of_mass(beam((400, 400), 3, 200, 10), cut_fraction=0.2)
+    assert r['clipped'] and r['reason'] == 'spot touches the frame edge', r
     hot = beam((400, 400), 0, 0, 1, amplitude=0)
     hot[50, 60] = 4000                                   # a hot pixel is not a spot
     r = center_of_mass(hot)

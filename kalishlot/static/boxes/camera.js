@@ -752,7 +752,7 @@ export function createCameraBox(device, container, sendCommand) {
     }
     updateComMarkerButton();
   }
-  showComState(device.com ?? false, device.com_cut ?? 0.2);
+  showComState(device.com ?? false, device.com_cut ?? 0);
   comCheck.onchange = () => {
     sendCommand(device.device_id, comCheck.checked ? 'com_on' : 'com_off')
       .catch((e) => { status.textContent = e.message; });
@@ -1613,7 +1613,7 @@ export function createCameraBox(device, container, sendCommand) {
       guess = describe.guess
         ? { x: describe.guess.x_0, y: describe.guess.y_0, r: describe.guess.sigma } : null;
       showThreshold(describe.fit_threshold ?? 0);
-      showComState(describe.com ?? false, describe.com_cut ?? 0.2);
+      showComState(describe.com ?? false, describe.com_cut ?? 0);
       showMarkers(describe.markers ?? []);
       for (const setting of describe.settings ?? []) {
         showAppliedSetting(setting.name, setting.value);
