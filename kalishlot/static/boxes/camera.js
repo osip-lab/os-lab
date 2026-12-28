@@ -90,7 +90,7 @@ export function createCameraBox(device, container, sendCommand) {
       </span>
       <span class="subgroup">
         <label class="field" title="1 mm grid, centered on the image">
-          <input type="checkbox" class="cam-grid" data-key="G"> grid</label>
+          <input type="checkbox" class="cam-grid" data-key="G" checked> grid</label>
       </span>
       <span class="subgroup">
         <label class="field"
@@ -600,12 +600,12 @@ export function createCameraBox(device, container, sendCommand) {
     ['y', 'y₀', 'px', 'aux', 'fit'],
     ['angle', 'major axis', '', 'aux', 'fit'],
     ['time', 'fit', 's', 'aux time', 'fit'],
+    ['comWidthX', 'spatial std x', 'mm', 'aux', 'com'],
+    ['comWidthY', 'spatial std y', 'mm', 'aux', 'com'],
     ['comX', 'CoM x', 'px', 'aux com', 'com'],
     ['comY', 'CoM y', 'px', 'aux com', 'com'],
     ['comStdX', 'time std x', 'px', 'aux', 'com'],
     ['comStdY', 'time std y', 'px', 'aux', 'com'],
-    ['comWidthX', 'spatial std x', 'mm', 'aux', 'com'],
-    ['comWidthY', 'spatial std y', 'mm', 'aux', 'com'],
   ]) {
     const cell = document.createElement('div');
     cell.className = `cam-fit-cell ${kind}`;
@@ -689,11 +689,11 @@ export function createCameraBox(device, container, sendCommand) {
         `x₀ = ${fixed(p.x_0, 1)} px, y₀ = ${fixed(p.y_0, 1)} px, major axis at ${angle}`);
     }
     if (showCom) {
-      summary.push(`CoM = (${fixed(comResult.sensor_x, 2)}, ${fixed(comResult.sensor_y, 2)}) sensor px, `
-        + `time std = (${fixed(comResult.std_x, 3)}, ${fixed(comResult.std_y, 3)}) px`,
-        `spatial std = (${fixed(comResult.sigma_x * pixelMm, 3)}, ${fixed(comResult.sigma_y * pixelMm, 3)}) mm, `
+      summary.push(`spatial std = (${fixed(comResult.sigma_x * pixelMm, 3)}, ${fixed(comResult.sigma_y * pixelMm, 3)}) mm, `
         + `ellipse diameters (4 std) = (${fixed(4 * comResult.sigma_x * pixelMm, 3)}, `
-        + `${fixed(4 * comResult.sigma_y * pixelMm, 3)}) mm`);
+        + `${fixed(4 * comResult.sigma_y * pixelMm, 3)}) mm`,
+        `CoM = (${fixed(comResult.sensor_x, 2)}, ${fixed(comResult.sensor_y, 2)}) sensor px, `
+        + `time std = (${fixed(comResult.std_x, 3)}, ${fixed(comResult.std_y, 3)}) px`);
     }
 
     const parts = [];
