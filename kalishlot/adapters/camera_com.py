@@ -41,6 +41,8 @@ results are kept with their frame times, for in-process consumers that need
 fresh positions after a move (com_samples); browsers get a 'com' event a few
 times a second. Scripts get the same results through the command com_samples
 {n, since, timeout} (alignment/com_measure.py uses it for the alignment loop).
+The 'com' event also carries std_x, std_y: how much the centre moved over the
+last COM_STD_WINDOW_S (position_std; not the spot size sigma_x, sigma_y).
 
 On demand (camera_demand.py): computed while the box shows it (com_on, the
 only thing 'com_status' and describe()['com'] report) or another consumer
@@ -61,6 +63,7 @@ COM_DEFAULT_CUT = 0.2         # fraction of the peak height above background
 COM_MAX_RATE_HZ = 30.0
 COM_EMIT_INTERVAL_S = 0.1     # 10 Hz to the browsers
 COM_HISTORY = 300             # results kept for com_samples (10 s at 30 Hz)
+COM_STD_WINDOW_S = 10.0       # std of the position over this (COM_HISTORY must cover it)
 COM_SAMPLES_MAX_TIMEOUT_S = 10.0   # the command blocks an HTTP request: stay under its 15 s
 MIN_SNR = 8.0                 # peak height in noise std for "there is a spot"
 NOISE_CUT_SIGMAS = 5.0        # the cut is never closer to the background than this
@@ -155,6 +158,20 @@ def _json_safe(result):
         else:
             out[key] = value
     return out
+
+
+def position_std(results, window_s=COM_STD_WINDOW_S):
+    """(std_x, std_y) in px of the centre over the valid results of the last
+    `window_s` before the newest one; (None, None) with fewer than two."""
+    if not results:
+        return None, None
+    start = results[-1]['frame_time_s'] - window_s
+    points = [(r['sensor_x'], r['sensor_y']) for r in results
+              if r['valid'] and r['frame_time_s'] >= start]
+    if len(points) < 2:
+        return None, None
+    std_x, std_y = np.std(points, axis=0, ddof=1)
+    return float(std_x), float(std_y)
 
 
 class ComLoop:
@@ -252,8 +269,12 @@ class CameraComMixin:
         now = time.monotonic()
         if now - self._com_last_emit >= COM_EMIT_INTERVAL_S:
             self._com_last_emit = now
+            with self._com_cond:
+                history = list(self._com_history)
+            std_x, std_y = position_std(history)
+            event = {**result, 'std_x': std_x, 'std_y': std_y}
             self.emit({'type': 'com', **{k: (round(v, 3) if isinstance(v, float) else v)
-                                         for k, v in result.items()}})
+                                         for k, v in event.items()}})
 
     def _stop_com(self):
         self._com_demand.reset()

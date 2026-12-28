@@ -15,7 +15,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from adapters.camera_com import center_of_mass  # noqa: E402
+from adapters.camera_com import center_of_mass, position_std  # noqa: E402
 from adapters.dummy_camera import DummyCameraAdapter  # noqa: E402
 
 rng = np.random.default_rng(1)
@@ -87,6 +87,19 @@ def check_speed():
     print(f'speed: {ms:.1f} ms on 2048x2048, {ms_small:.1f} ms on 720x546')
 
 
+def check_position_std():
+    def result(t, x, y, valid=True):
+        return {'valid': valid, 'frame_time_s': t, 'sensor_x': x, 'sensor_y': y}
+    assert position_std([]) == (None, None)
+    assert position_std([result(0, 1, 1)]) == (None, None)
+    # an old position and a spot-less frame do not count
+    std = position_std([result(0, 900, 900), result(95, 10, 20), result(96, 0, 0, valid=False),
+                        {'valid': False, 'reason': 'error', 'frame_time_s': 97},
+                        result(100, 12, 20)])
+    assert abs(std[0] - 2 ** 0.5) < 1e-9 and std[1] == 0, std
+    print('position std ok (window, invalid results left out)')
+
+
 def check_adapter():
     cam = DummyCameraAdapter('synthetic-0')
     cam.FRAME_RATE = 30.0
@@ -132,8 +145,13 @@ def check_adapter():
             raise AssertionError('accepted cut 1.5')
         time.sleep(0.3)
         kinds = set()
+        last_com = None
         while not events.empty():
-            kinds.add(events.get_nowait().get('type'))
+            event = events.get_nowait()
+            kinds.add(event.get('type'))
+            if event.get('type') == 'com':
+                last_com = event
+        assert last_com['std_x'] < 0.5 and last_com['std_y'] < 0.5, last_com   # a still beam
         assert {'com', 'com_status'} <= kinds, kinds
         cam.command('com_off', {})
         assert cam.describe()['com'] is False
@@ -150,6 +168,7 @@ def run():
     check_accuracy()
     check_flags()
     check_speed()
+    check_position_std()
     check_adapter()
 
 

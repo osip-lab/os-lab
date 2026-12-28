@@ -25,7 +25,8 @@
 // fast position readout (pink cross, dashed 2σ ellipse of its moments) for
 // steering a spot onto a marker. 'cut' is the fraction of the peak height
 // above background below which pixels are ignored; 'CoM → marker' makes a
-// marker at the current centre (a target for the spot aligner).
+// marker at the current centre (a target for the spot aligner). Next to the
+// centre: its standard deviation over the last 10 s, i.e. how much it moves.
 //
 // Returns a cleanup function that closes the socket.
 
@@ -598,6 +599,8 @@ export function createCameraBox(device, container, sendCommand) {
     ['time', 'fit', 's', 'aux time', 'fit'],
     ['comX', 'CoM x', 'px', 'aux com', 'com'],
     ['comY', 'CoM y', 'px', 'aux com', 'com'],
+    ['comStdX', 'std x (10 s)', 'px', 'aux', 'com'],
+    ['comStdY', 'std y (10 s)', 'px', 'aux', 'com'],
   ]) {
     const cell = document.createElement('div');
     cell.className = `cam-fit-cell ${kind}`;
@@ -656,6 +659,8 @@ export function createCameraBox(device, container, sendCommand) {
     groupCells.com[0].classList.toggle('first', fitCellsOn);
     fitCells.comX.textContent = showCom ? fixed(comResult.sensor_x, 2) : '—';
     fitCells.comY.textContent = showCom ? fixed(comResult.sensor_y, 2) : '—';
+    fitCells.comStdX.textContent = showCom ? fixed(comResult.std_x, 3) : '—';
+    fitCells.comStdY.textContent = showCom ? fixed(comResult.std_y, 3) : '—';
     if (!showFit) {
       for (const key of ['minor', 'major', 'ratio', 'x', 'y', 'angle', 'time']) {
         fitCells[key].textContent = '—';
@@ -675,7 +680,8 @@ export function createCameraBox(device, container, sendCommand) {
         `x₀ = ${fixed(p.x_0, 1)} px, y₀ = ${fixed(p.y_0, 1)} px, major axis at ${angle}`);
     }
     if (showCom) {
-      summary.push(`CoM = (${fixed(comResult.sensor_x, 2)}, ${fixed(comResult.sensor_y, 2)}) sensor px`);
+      summary.push(`CoM = (${fixed(comResult.sensor_x, 2)}, ${fixed(comResult.sensor_y, 2)}) sensor px, `
+        + `std (10 s) = (${fixed(comResult.std_x, 3)}, ${fixed(comResult.std_y, 3)}) px`);
     }
 
     const parts = [];
@@ -1421,9 +1427,20 @@ export function createCameraBox(device, container, sendCommand) {
     // one PNG laid out like the box: title + info line, row cross-section
     // strip, image with overlays, column strip — at on-screen resolution
     const width = overlay.width, height = overlay.height;
-    const titleHeight = 40;
+    const infoFont = '11px Consolas, monospace';
     const figure = document.createElement('canvas');
     figure.width = width + GAP + STRIP;
+    // the info line wraps between its parts, so a narrow image does not cut it
+    const measure = figure.getContext('2d');
+    measure.font = infoFont;
+    const infoLines = [''];
+    for (const part of infoSummary.split('   |   ')) {
+      const last = infoLines.length - 1;
+      const joined = infoLines[last] ? `${infoLines[last]}   |   ${part}` : part;
+      if (!infoLines[last] || measure.measureText(joined).width <= figure.width - 8) infoLines[last] = joined;
+      else infoLines.push(part);
+    }
+    const titleHeight = 26 + 14 * infoLines.length;
     figure.height = titleHeight + STRIP + GAP + height;
     const ctx = figure.getContext('2d');
     ctx.fillStyle = '#1a1d26';
@@ -1432,8 +1449,8 @@ export function createCameraBox(device, container, sendCommand) {
     ctx.font = 'bold 13px system-ui, sans-serif';
     ctx.fillText(`${device.label} — ${new Date().toLocaleString()}`, 4, 16);
     ctx.fillStyle = '#939aae';
-    ctx.font = '11px Consolas, monospace';
-    ctx.fillText(infoSummary, 4, 32);
+    ctx.font = infoFont;
+    infoLines.forEach((line, i) => ctx.fillText(line, 4, 32 + 14 * i));
     ctx.fillStyle = '#14161d';
     ctx.fillRect(0, titleHeight, width, STRIP);
     ctx.fillRect(width + GAP, titleHeight + STRIP + GAP, STRIP, height);
