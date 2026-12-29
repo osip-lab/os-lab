@@ -121,6 +121,17 @@ export function createCameraBox(device, container, sendCommand) {
         <button class="cam-copy-fit" data-key="W" title="copy the fitted beam radii w_minor, w_major (mm) and their ratio w_major / w_minor, tab-separated, to the clipboard">copy w</button>
         <button class="cam-record-fit" data-key="V" title="append the current fit values to the log">record fit values</button>
       </span>
+      <span class="subgroup cam-video">
+        <select class="cam-video-format" title="MP4: 8-bit video. RAW: full-depth frames, uncompressed">
+          <option value="mp4">MP4</option>
+          <option value="raw">RAW</option>
+        </select>
+        <label class="field">fps <input type="number" class="cam-video-fps" min="0.1" max="1000" value="10"></label>
+        <label class="field">length <input type="number" class="cam-video-length" min="0.1" max="3600" value="10"><span class="unit">s</span></label>
+        <label class="field">bitrate <input type="number" class="cam-video-bitrate" min="0.1" max="1000" value="8"><span class="unit">Mbit/s</span></label>
+        <button class="cam-video-toggle">record video</button>
+        <span class="cam-video-info readout"></span>
+      </span>
       <span class="cam-status status-line"></span>
     </div>
     <div class="cam-info"></div>
@@ -1530,12 +1541,77 @@ export function createCameraBox(device, container, sendCommand) {
     status.textContent = 'recorded fit values to the log';
   };
 
+  // ------------------------------------------------------- video recording
+  // Files are written by the server, on its own PC (adapters/camera_video.py).
+  const video = {
+    format: container.querySelector('.cam-video-format'),
+    fps: container.querySelector('.cam-video-fps'),
+    length: container.querySelector('.cam-video-length'),
+    bitrate: container.querySelector('.cam-video-bitrate'),
+    toggle: container.querySelector('.cam-video-toggle'),
+    info: container.querySelector('.cam-video-info'),
+  };
+  let videoRecording = false;
+  const megabytes = (n) => (n >= 1e9 ? `${(n / 1e9).toFixed(2)} GB` : `${(n / 1e6).toFixed(1)} MB`);
+
+  function showVideoEstimate() {
+    const raw = video.format.value === 'raw';
+    video.bitrate.disabled = videoRecording || raw || !device.video_bitrate;
+    if (videoRecording) return;
+    const seconds = parseFloat(video.length.value);
+    let bytes = null;
+    if (raw) {
+      bytes = sensorW * sensorH * (levelsMax > 255 ? 2 : 1) * parseFloat(video.fps.value) * seconds;
+    } else if (device.video_bitrate) {
+      bytes = parseFloat(video.bitrate.value) * 1e6 / 8 * seconds;
+    }
+    if (bytes === null) video.info.textContent = 'size unknown (no bitrate control)';
+    else if (isFinite(bytes)) {
+      video.info.textContent = `≈ ${megabytes(bytes)}`
+        + (bytes > device.video_free_bytes ? ' (not enough disk space)' : '');
+    }
+  }
+
+  function showVideo(event) {
+    videoRecording = event.recording;
+    video.toggle.textContent = videoRecording ? 'stop video' : 'record video';
+    for (const element of [video.format, video.fps, video.length]) element.disabled = videoRecording;
+    showVideoEstimate();
+    if (videoRecording) {
+      video.info.textContent = `● ${event.elapsed_s.toFixed(0)} / ${event.duration_s} s, `
+        + megabytes(event.size_bytes);
+    } else if (event.path) {
+      video.info.textContent = `saved ${megabytes(event.size_bytes)}`
+        + (event.message ? ` (${event.message})` : '');
+      video.info.title = event.path;
+      status.textContent = `video: ${event.path}`;
+    }
+  }
+
+  for (const element of [video.format, video.fps, video.length, video.bitrate]) {
+    element.addEventListener('input', showVideoEstimate);
+  }
+  video.toggle.onclick = () => {
+    const request = videoRecording
+      ? sendCommand(device.device_id, 'video_stop')
+      : sendCommand(device.device_id, 'video_start', {
+        format: video.format.value,
+        fps: parseFloat(video.fps.value),
+        duration_s: parseFloat(video.length.value),
+        bitrate_mbps: parseFloat(video.bitrate.value),
+      });
+    request.catch((e) => { status.textContent = e.message; });
+  };
+  showVideoEstimate();
+  if (device.video?.recording) showVideo(device.video);
+
   // ----------------------------------------------------------- the stream
   const stream = connectDeviceStream({
     deviceId: device.device_id,
     status,
     onEvent(event) {
       if (event.type === 'status') setPlaying(event.playing);
+      else if (event.type === 'video') showVideo(event);
       else if (event.type === 'setting_applied') {
         showAppliedSetting(event.name, event.value);
       }
@@ -1580,6 +1656,7 @@ export function createCameraBox(device, container, sendCommand) {
         showMarkers(event.markers);
       } else if (event.type === 'roi') {
         applyRoiState(event.roi, event.sensor_shape, event.sensor_full);
+        showVideoEstimate();   // the RAW size depends on the frame size
         status.textContent = event.roi
           ? `ROI ${event.roi.width}×${event.roi.height} applied`
           : (editRect ? 'drag the rectangle, then choose apply' : 'ROI cleared');
@@ -1620,6 +1697,7 @@ export function createCameraBox(device, container, sendCommand) {
       }
       redrawOverlay();
       updateInfo();
+      if (describe.video) showVideo(describe.video);
     },
   });
 

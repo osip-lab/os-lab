@@ -23,6 +23,7 @@ pythonnet~=3.0.5  # for ADI ACE for connection to ADC and DAC
 pyperclip~=1.9.0  # for copying into the clipboard
 send2trash~=2.1.0  # for moving files to trash instead of permanent deletion
 jsbeautifier~=1.15.1  # for prettier jsons
+imageio-ffmpeg~=0.8.2  # MP4 recording with a set bitrate (kalishlot)
 pillow~=11.3.0
 opencv-python~=4.11.0.86
 PyAutoGUI~=0.9.54

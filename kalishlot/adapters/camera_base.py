@@ -67,13 +67,15 @@ from .base import DeviceAdapter
 from .camera_com import CameraComMixin
 from .camera_fit import CameraFitMixin
 from .camera_markers import CameraMarkersMixin
+from .camera_video import CameraVideoMixin
 
 CAMERA_COMMANDS = ['play', 'pause', 'snap', 'set_setting',
                    'fit_on', 'fit_off', 'set_guess', 'clear_guess',
                    'set_fit_threshold', 'auto_trigger', 'set_roi', 'clear_roi',
                    'set_markers',
                    'save_markers', 'load_markers',
-                   'com_on', 'com_off', 'set_com_cut', 'com_samples']
+                   'com_on', 'com_off', 'set_com_cut', 'com_samples',
+                   'video_start', 'video_stop']
 
 RECORD_MAX_S = 10.0
 RECORD_MAX_BYTES = 1.0e9
@@ -94,7 +96,7 @@ class Recording:
         return np.stack(self.frames) if self.frames else np.empty((0, 0, 0))
 
 class CameraAdapterBase(CameraFitMixin, CameraComMixin, CameraMarkersMixin,
-                        DeviceAdapter):
+                        CameraVideoMixin, DeviceAdapter):
     """Shared camera behavior; subclasses provide only the hardware hooks.
 
     Hooks to implement (besides type_name / display_name / list_available):
@@ -142,6 +144,7 @@ class CameraAdapterBase(CameraFitMixin, CameraComMixin, CameraMarkersMixin,
         self._init_fit()
         self._init_com()
         self._init_markers()
+        self._init_video()
         self._playing = True
         # the next frame is a requested single frame: shown even when it is
         # below the trigger, since it was asked for
@@ -204,6 +207,7 @@ class CameraAdapterBase(CameraFitMixin, CameraComMixin, CameraMarkersMixin,
     def close(self):
         self._stop_fit()
         self._stop_com()
+        self._stop_video()
         self._close()
 
     def _frame_shape(self):
@@ -227,6 +231,7 @@ class CameraAdapterBase(CameraFitMixin, CameraComMixin, CameraMarkersMixin,
                               x // step:(x + width) // step]
         if self._recording is not None:
             self._record_frame(frame)
+        self._video_frame(frame, display)
         # taps see every frame - they watch the light itself, blinks
         # included; the trigger only decides what is shown and fitted
         for tap in self._frame_taps:
@@ -460,7 +465,8 @@ class CameraAdapterBase(CameraFitMixin, CameraComMixin, CameraMarkersMixin,
                 'settings': self._settings_schema(),
                 **self.fit_describe(),
                 **self.com_describe(),
-                **self.markers_describe()}
+                **self.markers_describe(),
+                **self.video_describe()}
 
     def command(self, name, args):
         result = self.fit_command(name, args)
@@ -468,6 +474,8 @@ class CameraAdapterBase(CameraFitMixin, CameraComMixin, CameraMarkersMixin,
             result = self.com_command(name, args)
         if result is None:
             result = self.markers_command(name, args)
+        if result is None:
+            result = self.video_command(name, args)
         if result is not None:
             return result
         if name == 'play':
