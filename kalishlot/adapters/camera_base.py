@@ -3,8 +3,9 @@
 The frontend camera box (static/boxes/camera.js) is shared by ALL cameras —
 Basler, Ximea, synthetic, whatever comes next — and only speaks the generic
 vocabulary implemented here: commands play / pause / snap / set_setting plus
-the Gaussian-fit, ROI, intensity-monitor and marker commands, events status /
-setting_applied / fit_status / fit / guess / roi / levels / markers / error,
+the Gaussian-fit, centre-of-mass, ROI and marker commands,
+events status / setting_applied / fit_status / fit / guess / com_status / com /
+roi / markers / error,
 and a describe() with a settings schema.
 
 Adding a camera brand therefore means:
@@ -30,6 +31,23 @@ not of the whole sensor. describe() carries the ROI's position on the sensor
 ('roi') and the uncropped size ('sensor_full') for the readouts that want
 absolute coordinates.
 
+Fit and centre of mass on demand
+--------------------------------
+Computed while anyone needs them, once however many do (camera_demand.py):
+the box's checkboxes (fit_on / com_on) only say the box shows them. Other
+consumers say they need them with require(feature, holder) / release(feature,
+holder) (continuous, e.g. the analysis box) or lease(feature) (each call keeps
+it computed for LEASE_S; com_samples leases by itself), feature 'fit' or 'com'.
+
+Frame taps
+----------
+add_frame_tap(callback) / remove_frame_tap(callback): callback(frame) runs in
+the frame-producing thread for EVERY frame (after the ROI crop, before the
+display trigger), for in-process consumers that compute their own numbers
+from the image — the analysis box's intensity, for one — without the camera
+box having a feature for them. A tap must be quick (keep a reference, and do
+the work in your own thread): it is on the camera's frame path.
+
 On-demand recording
 -------------------
 start_recording() / stop_recording() keep every streamed frame, with its
@@ -46,16 +64,17 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from .base import DeviceAdapter
+from .camera_com import CameraComMixin
 from .camera_fit import CameraFitMixin
-from .camera_levels import CameraLevelsMixin
 from .camera_markers import CameraMarkersMixin
 from .camera_video import CameraVideoMixin
 
 CAMERA_COMMANDS = ['play', 'pause', 'snap', 'set_setting',
                    'fit_on', 'fit_off', 'set_guess', 'clear_guess',
-                   'set_fit_threshold', 'set_roi', 'clear_roi',
-                   'levels_on', 'levels_off', 'set_markers',
+                   'set_fit_threshold', 'auto_trigger', 'set_roi', 'clear_roi',
+                   'set_markers',
                    'save_markers', 'load_markers',
+                   'com_on', 'com_off', 'set_com_cut', 'com_samples',
                    'video_start', 'video_stop']
 
 RECORD_MAX_S = 10.0
@@ -76,7 +95,7 @@ class Recording:
     def stack(self):
         return np.stack(self.frames) if self.frames else np.empty((0, 0, 0))
 
-class CameraAdapterBase(CameraFitMixin, CameraLevelsMixin, CameraMarkersMixin,
+class CameraAdapterBase(CameraFitMixin, CameraComMixin, CameraMarkersMixin,
                         CameraVideoMixin, DeviceAdapter):
     """Shared camera behavior; subclasses provide only the hardware hooks.
 
@@ -88,7 +107,10 @@ class CameraAdapterBase(CameraFitMixin, CameraLevelsMixin, CameraMarkersMixin,
       _apply_setting(name, value) apply a setting; must emit — possibly later,
                                   from the device thread — 'setting_applied'
                                   with the value the HARDWARE accepted
-      _settings_schema()          list of setting dicts for describe()
+      _settings_schema()          list of setting dicts for describe(); one
+                                  with 'readonly': True is shown, not set
+                                  (the frame rate, which follows the
+                                  exposure), and is neither saved nor restored
       _sensor_shape()             [height, width] of the UNCROPPED sensor
                                   (the ROI is applied on top of it here)
 
@@ -120,7 +142,7 @@ class CameraAdapterBase(CameraFitMixin, CameraLevelsMixin, CameraMarkersMixin,
     def __init__(self, address):
         super().__init__(address)
         self._init_fit()
-        self._init_levels()
+        self._init_com()
         self._init_markers()
         self._init_video()
         self._playing = True
@@ -132,6 +154,8 @@ class CameraAdapterBase(CameraFitMixin, CameraLevelsMixin, CameraMarkersMixin,
         self._recording = None          # a Recording while recording
         self._record_limits = (RECORD_MAX_S, RECORD_MAX_BYTES)
         self._record_lock = threading.Lock()
+        # replaced, never mutated, so the frame thread iterates without a lock
+        self._frame_taps = ()
 
     # ------------------------------------------------------ hardware hooks
     def _open(self):
@@ -182,6 +206,7 @@ class CameraAdapterBase(CameraFitMixin, CameraLevelsMixin, CameraMarkersMixin,
 
     def close(self):
         self._stop_fit()
+        self._stop_com()
         self._stop_video()
         self._close()
 
@@ -207,14 +232,50 @@ class CameraAdapterBase(CameraFitMixin, CameraLevelsMixin, CameraMarkersMixin,
         if self._recording is not None:
             self._record_frame(frame)
         self._video_frame(frame, display)
-        # the intensity chart measures every frame - it watches the light
-        # itself, blinks included; the trigger only decides what is shown
-        self._store_levels_frame(frame)
+        # taps see every frame - they watch the light itself, blinks
+        # included; the trigger only decides what is shown and fitted
+        for tap in self._frame_taps:
+            try:
+                tap(frame)
+            except Exception:
+                pass   # a consumer's bug must not stop the stream
         force, self._snap_requested = self._snap_requested, False
         if not self._passes_trigger(frame, force=force):
             return   # below the trigger: the view holds the last bright frame
         self._store_display_frame(display)
         self._store_fit_frame(frame)
+        self._store_com_frame(frame, roi)
+
+    # ------------------------------------------------- fit / CoM on demand
+    def _demand(self, feature):
+        if feature == 'fit':
+            return self._fit_demand
+        if feature == 'com':
+            return self._com_demand
+        raise ValueError(f'unknown feature {feature!r} (fit or com)')
+
+    def require(self, feature, holder):
+        """Compute `feature` ('fit' / 'com') until release(feature, holder),
+        whatever the box shows."""
+        self._demand(feature).add(holder)
+        if feature == 'fit':
+            self._refit_now()
+
+    def release(self, feature, holder):
+        self._demand(feature).discard(holder)
+
+    def lease(self, feature, seconds=None):
+        """Compute `feature` for the next `seconds` (default LEASE_S) at least."""
+        demand = self._demand(feature)
+        demand.extend() if seconds is None else demand.extend(float(seconds))
+
+    # ----------------------------------------------------------- frame taps
+    def add_frame_tap(self, callback):
+        """callback(frame) for every frame from now on (see the module doc)."""
+        self._frame_taps = self._frame_taps + (callback,)
+
+    def remove_frame_tap(self, callback):
+        self._frame_taps = tuple(t for t in self._frame_taps if t != callback)
 
     # ------------------------------------------------------------ recording
     def start_recording(self, max_s=RECORD_MAX_S, max_bytes=RECORD_MAX_BYTES):
@@ -321,9 +382,6 @@ class CameraAdapterBase(CameraFitMixin, CameraLevelsMixin, CameraMarkersMixin,
         """
         previous = self._roi
         self._roi = roi
-        # the intensity monitor is now measuring a different set of pixels,
-        # and a step in its trace should only ever mean the light changed
-        self._clear_levels()
         shift_x = (previous['x'] if previous else 0) - (roi['x'] if roi else 0)
         shift_y = (previous['y'] if previous else 0) - (roi['y'] if roi else 0)
         if self._fit_guess is not None:
@@ -347,12 +405,20 @@ class CameraAdapterBase(CameraFitMixin, CameraLevelsMixin, CameraMarkersMixin,
     # -------------------------------------------------- settings persistence
     def settings_snapshot(self):
         return {'settings': {setting['name']: setting['value']
-                             for setting in self._settings_schema()},
+                             for setting in self._settings_schema()
+                             if not setting.get('readonly')},
                 'roi': self._roi,
+                'com_cut': self._com_cut,
                 'markers': self.markers_describe()['markers']}
 
     def restore_settings(self, snapshot):
         self.restore_markers(snapshot.get('markers'))
+        try:
+            cut = float(snapshot.get('com_cut', self._com_cut))
+            if 0.0 <= cut < 1.0:
+                self._com_cut = cut
+        except (TypeError, ValueError):
+            pass
         applied = False
         # The ROI goes first. The frame rate a camera can sustain depends on
         # the geometry, and a camera opens on the whole sensor, where the
@@ -369,7 +435,13 @@ class CameraAdapterBase(CameraFitMixin, CameraLevelsMixin, CameraMarkersMixin,
                 applied = True
             except Exception:
                 pass  # sensor/binning changed under the stored ROI: skip it
+        # a value that is only shown (and an old layout's saved frame rate,
+        # from when the XIMEA's could be set) is not put back
+        shown_only = {setting['name'] for setting in self._settings_schema()
+                      if setting.get('readonly')}
         for name, value in (snapshot.get('settings') or {}).items():
+            if name in shown_only:
+                continue
             try:
                 self._apply_setting(name, float(value))
                 applied = True
@@ -392,14 +464,14 @@ class CameraAdapterBase(CameraFitMixin, CameraLevelsMixin, CameraMarkersMixin,
                 'playing': self._playing,
                 'settings': self._settings_schema(),
                 **self.fit_describe(),
-                **self.levels_describe(),
+                **self.com_describe(),
                 **self.markers_describe(),
                 **self.video_describe()}
 
     def command(self, name, args):
         result = self.fit_command(name, args)
         if result is None:
-            result = self.levels_command(name, args)
+            result = self.com_command(name, args)
         if result is None:
             result = self.markers_command(name, args)
         if result is None:

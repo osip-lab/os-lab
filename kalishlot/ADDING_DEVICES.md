@@ -130,29 +130,12 @@ Conventions the existing frontend already understands:
   translates onto the sensor. Everything else in the box (fit results, the
   guess circle, the cross-sections) is in those same current-frame pixels; the
   guess is carried across a crop and dropped when it falls outside.
-- **Intensity monitor** (cameras): `CameraLevelsMixin` in
-  `adapters/camera_levels.py`, already mixed into `CameraAdapterBase` — a new
-  camera inherits it and needs no work. Commands `levels_on` / `levels_off`,
-  events `levels_status` and the periodic `levels`, which carries the whole
-  visible window (median / 99th percentile / maximum pixel value — the box
-  draws only the p99 today, on a fixed 0..`levels_max` axis and with a dashed
-  line at its 10 s mean; the other two are one commented-out line each in
-  `LEVELS_SERIES` in camera.js, and each drawn series gets its own mean line) rather than the newest point: `levels` is in `COALESCE_EVENT_TYPES`, so a dropped event
-  must cost a stalled viewer a late redraw and never a hole in the trace.
-  Times are sent as **seconds before now**, so nothing depends on the
-  browser's clock matching the server's. Three rules worth keeping:
-  - **the quantiles are subsampled, the maximum is not.** On a 2048x2048
-    frame the exact quantiles cost ~46 ms in the camera's own thread against
-    ~4 ms subsampled, for a 0.07% difference — but the maximum exists to
-    catch saturation, and subsampling would miss the one hot spot;
-  - **sampling is throttled** (`LEVELS_SAMPLE_INTERVAL_S`, with a 10%
-    tolerance so the throttle does not beat against the frame period), so a
-    100 Hz camera does not pay for a 10 Hz question;
-  - **a point is aged off when the window is sent, not only when it is
-    appended** — nothing appends on a paused camera, and the chart's x axis
-    means "seconds ago".
-  The window is never saved; it is deliberately not in `settings_snapshot()`,
-  and an ROI change clears it, because the pixels being measured changed.
+- **Frame taps** (cameras): `add_frame_tap(callback)` / `remove_frame_tap`
+  on `CameraAdapterBase`; `callback(frame)` runs in the frame thread for every
+  frame (after the ROI crop, before the display trigger). For in-process
+  consumers that compute their own numbers from the image without a feature in
+  the camera box: the analysis box's intensity (median / 99% / max) is one. A
+  tap only keeps a reference; the work happens in the consumer's own thread.
 - **Markers** (cameras): `CameraMarkersMixin` in `adapters/camera_markers.py`,
   already mixed into `CameraAdapterBase`. One command, `set_markers`, replaces
   the whole list (the box sends it after every add / rename / show-hide /
@@ -174,6 +157,15 @@ Conventions the existing frontend already understands:
   sensor, or the ROI — see above); the frontend scales them using
   `describe()['sensor_shape']` (add it next to the possibly-downsampled
   `frame_shape`).
+  **Fit and centre of mass run on demand** (`adapters/camera_demand.py`):
+  while the box shows them (`fit_on` / `com_on`, all that `fit_status`,
+  `com_status` and `describe()['fitting']` / `['com']` report) or while another
+  consumer needs them: `require(feature, holder)` / `release(feature, holder)`
+  for a continuous need (the analysis box), `lease(feature)` for a
+  request-based one (the aligner; `com_samples` leases by itself, so scripts
+  over HTTP need nothing switched on). `describe()['fit_running']` /
+  `['com_running']` say whether they are computed now. The work is done once
+  however many need it, and a box with its checkbox off ignores the results.
   The **fit trigger** handles blinking beams (e.g. resonator transmission
   during a scan): frames whose brightness — mean inside the guess circle's
   bounding square, else a 99th-percentile measure, both in counts above
@@ -293,6 +285,28 @@ UI conventions: settings inputs commit on **Enter or focus loss** (the lab's
 explicit preference), and after a `setting_applied` event the input shows the
 value the hardware accepted.
 
+### Keyboard keys for the box
+
+`static/keyboard.js` gives every box keyboard control without any wiring in
+the box: Tab moves between boxes, Esc steps back out, and `;` (pick mode)
+reaches any control by a letter badge. To give a control a fixed key, put it
+on the element: `data-key="F"` (several: `data-key="P Space"`, Shift with
+`Shift+F`). The key acts only in the focused box, the tooltip gets the key
+appended automatically, and `?` lists it. A button, checkbox, radio or
+`<summary>` is clicked; a number/text field is focused; a `<select>` opens.
+
+- Avoid the header's keys (Shift+A, Shift+D, Shift+S, Shift+L, `?`) and the
+  box header's (Shift+W, Shift+X); bare letters and Shift+letters are free of
+  browser shortcuts. Keys follow the physical key, not the layout.
+- A list with its own navigation is a zone: `data-key-zone` plus a
+  `data-key` on its container; rows `data-zone-row`, and in a row
+  `data-row-toggle` (Space), `data-row-rename` (F2/Enter) and
+  `data-row-delete` (Delete twice). Keys inside the zone only work after
+  entering it. The camera's marker list is the example.
+- `B` is taken page-wide (`registerGlobalKey` in `app.js`): it records the aligner's current state from
+  whatever box is focused, satellite windows included.
+- So far only the camera box has fixed keys; the other boxes rely on pick mode.
+
 ## A box that is not a device: the synced video + scope pipeline
 
 `adapters/synced_pipeline.py` + `static/boxes/synced_pipeline.js` is a *virtual*
@@ -349,6 +363,34 @@ sampling conditions (rate, samples, each channel's range and coupling) in the
 title, read from the session / scope json beside it; a `.mkv` / `.avi` / `.mp4` /
 `.npy` frames file -> `kalishlot/plot_video.py` (moved here from
 `utilities/media_tools`). Each runs as its own process on the lab PC.
+
+## A new signal for the aligner box
+
+The aligner box (`adapters/aligner.py`, see MECHANICAL_CONTROL.md "Aligner box") offers every signal
+the open devices can measure. To make a device's quantity alignable, add a provider class to
+`alignment/signals.py` (`available(devices)`, `owns(id, devices)`, `prepare(ids, devices)`,
+`measure(ids, devices, since)` -> `{id: Metric}`; ids are `<device_id>/<quantity>`) and list it in
+`PROVIDERS`. It must measure only data taken after `since` (host time) and read the adapter
+in-process. `ComSignals` (camera centre of mass) is the example.
+
+## A new quantity for the analysis box
+
+The analysis box (`adapters/analysis.py` + `static/boxes/analysis.js`) plots chosen
+numbers of the open boxes against time, one row per line. It lists by itself what
+each open box offers (`quantities_of(adapter)`: `{'key', 'label', 'unit'}`) and
+records it in its own sampler thread, in-process. To offer a new device's numbers:
+add a branch to `quantities_of` and read it in `_tick` - from the adapter's own
+events through a listener (the cameras' fit and centre of mass: `camera_value`),
+from the camera frames themselves through a frame tap (`FRAME_QUANTITIES` and
+`frame_values`: a new number from the image is one entry in each, no camera-box
+feature needed), from its data buffers (the
+scope's rings: `_read_scope`, min/max per bin so peaks survive any window), or by
+polling (motion axis positions). Computed numbers from those buffers are fine too: the
+photodiode's fundamental peak height (`fund.D.by.B`, `_read_peaks`, the aligner's
+`alignment/scope_peaks.py` on blocks of the rings). A missing value is `None` (a gap), never 0. Lines
+share a y axis per unit (first unit left, second right, a third is not drawn), so
+give comparable quantities the same unit string (lengths in `um`).
+`python kalishlot/test_analysis.py` tests it without hardware.
 
 ## Step 4 — test without hardware first
 

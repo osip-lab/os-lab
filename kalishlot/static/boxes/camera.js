@@ -3,8 +3,8 @@
 // ellipse overlay + cross-section plots, an ROI, and two draggable circles:
 //   marker ◯ — labelled annotations kept by the server (so every viewer
 //              and every reload sees the same set), in sensor pixels so they
-//              stay put when the ROI changes; from two markers on, a list
-//              beside the image renames, hides and deletes them;
+//              stay put when the ROI changes; a list beside the image
+//              renames, hides and deletes them;
 //   guess ◯  — the fit's initial guess (dashed green): center -> (x_0, y_0),
 //              radius -> sigma; lives on the server so the fit can use it.
 // Shared by every camera-like device type (dummy, Basler).
@@ -17,20 +17,26 @@
 // Whether the crop happens in the camera or in the server is the adapter's
 // business; nothing here depends on which.
 //
-// The 'intensity' checkbox puts a strip chart beside the image: the 99th
-// percentile pixel value over the last 30 s, against a fixed 0..full-scale
-// axis, for watching the light while a knob on the bench is turned, with a
-// dashed line at its mean over the last 10 s — the steadier number to read
-// off while turning. The server also sends the median and the maximum of
-// every frame — see LEVELS_SERIES to put either back on the chart (each
-// drawn series gets its own mean line). It measures and remembers that
-// window; nothing is kept beyond it and nothing is saved.
+// The frame intensity (median / 99% / max pixel value) is not drawn here: the
+// analysis box (boxes/analysis.js) plots it, against time, straight from the
+// camera's frames, with nothing to switch on in this box.
+//
+// The 'CoM' checkbox turns on the server's centre of mass (camera_com.py): a
+// fast position readout (pink cross, dashed 2σ ellipse of its moments) for
+// steering a spot onto a marker. 'cut' is the fraction of the peak height
+// above background below which pixels are ignored; 'CoM → marker' makes a
+// marker at the current centre (a target for the spot aligner). Next to the
+// centre: 'time std', the standard deviation of its position over the last 10 s
+// (how much it moves), and 'spatial std', the intensity-weighted standard
+// deviation of the spot along x and y (how wide it is; the dashed ellipse's
+// diameters are 4 of these).
 //
 // Returns a cleanup function that closes the socket.
 
 import { connectDeviceStream } from './stream.js';
 import { logEntry } from './logger.js';
 import { showPlayToggle } from './transport.js';
+import { editZoneRow } from '../keyboard.js';
 
 const STRIP = 70;        // cross-section strip thickness, px
 const GAP = 4;
@@ -42,29 +48,15 @@ const COLOR_MARKER = 'rgba(0, 220, 220, 0.86)';
 // each new marker takes the first of these not already in use
 const MARKER_COLORS = ['#00dcdc', '#ffb347', '#d77ae6', '#8fd65a', '#ff7a7a',
                        '#6fa8ff', '#f0e05a', '#e6e6e6'];
-const MARKERS_W = 210;     // width of the marker list beside the image, px
+const MARKERS_W = 210;     // minimum width of the marker list beside the image, px
 const COLOR_GUESS = 'rgba(110, 255, 110, 0.86)';
+const COLOR_COM = 'rgba(255, 64, 170, 0.95)';    // centre of mass
 const COLOR_GRID = 'rgba(255, 255, 255, 0.28)';
 const COLOR_ROI = 'rgba(255, 205, 70, 0.95)';
 const GRID_SPACING_MM = 1;
 const ROI_HANDLE_PX = 9;   // hit radius for the rectangle's handles, css px
 const ROI_MIN_PX = 16;     // matches CameraAdapterBase.MIN_ROI_PX
 let roiGroupCount = 0;
-
-const LEVELS_MIN_W = 240;  // width the image gives up for the strip chart
-const LEVELS_AVERAGE_S = 10;  // span of the dashed mean line on that chart
-// Which of the server's numbers to draw — median = the background, p99 = the
-// beam, max = saturation. It sends all three every time —
-// point = [seconds ago, median, p99, max] — so a line commented out here is
-// the only thing standing between it and the chart: uncomment it to get the
-// series back, no server change and no reconnect needed. `index` is its slot
-// in that point, named rather than positional so commenting one out does not
-// silently shift the others onto the wrong data.
-const LEVELS_SERIES = [
-  // { label: 'median', stroke: 'rgb(110, 170, 240)', index: 1 },
-  { label: 'p99', stroke: 'rgb(255, 190, 60)', index: 2 },
-  // { label: 'max', stroke: 'rgb(232, 96, 96)', index: 3 },
-];
 
 export function createCameraBox(device, container, sendCommand) {
   // fit coordinates are pixels of the frame the camera currently delivers —
@@ -81,27 +73,31 @@ export function createCameraBox(device, container, sendCommand) {
   const roiGroup = `cam-roi-${++roiGroupCount}`;
   container.innerHTML = `
     <div class="toolbar cam-controls">
-      <button class="play-toggle"></button>
-      <button data-command="snap">single frame</button>
+      <button class="play-toggle" data-key="P Space" aria-label="play / pause"></button>
+      <button data-command="snap" data-key="S">single frame</button>
       <span class="subgroup cam-settings"></span>
       <span class="subgroup">
         <label class="field">
-          <input type="checkbox" class="cam-fit"> fit</label>
-        <button class="cam-fit-marker" disabled title="make a marker from the current fit (its 2σ ellipse). Available while the video is paused and the fit has a result">fit → marker</button>
+          <input type="checkbox" class="cam-fit" data-key="F"> fit</label>
+        <button class="cam-fit-marker" data-key="Shift+F" disabled title="make a marker from the current fit (its 2σ ellipse). Available once the fit has a result">fit → marker</button>
+      </span>
+      <span class="subgroup">
+        <label class="field" title="centre of mass of the spot, computed on the server for every frame (up to 30 per second; milliseconds each, unlike the fit): pink cross, readout in sensor pixels (the markers' units). The spot must be the brightest thing in the frame — crop with the ROI when it is not">
+          <input type="checkbox" class="cam-com" data-key="O"> CoM</label>
+        <label class="field" title="pixels below this fraction of the spot's height above background are ignored (never less than 5 noise std). Higher = less background, but a smaller part of the spot is used">
+          cut <input type="number" class="cam-com-cut" min="0" max="95" step="5">%</label>
+        <button class="cam-com-marker" data-key="Shift+O" disabled title="make a marker at the current centre of mass (a target to steer the spot back to). Available once the centre of mass has a result">CoM → marker</button>
       </span>
       <span class="subgroup">
         <label class="field" title="1 mm grid, centered on the image">
-          <input type="checkbox" class="cam-grid"> grid</label>
-      </span>
-      <span class="subgroup">
-        <label class="field"
-               title="strip chart beside the image: the 99th percentile pixel value over the last 30 s, on a fixed 0 to full-scale axis, with a dashed line at its 10 s mean — watch it while you change something on the bench">
-          <input type="checkbox" class="cam-levels"> intensity</label>
+          <input type="checkbox" class="cam-grid" data-key="G" checked> grid</label>
       </span>
       <span class="subgroup">
         <label class="field"
                title="show (and fit) only frames at least this bright, in counts above background: a dimmer frame is dropped and the view holds the last bright one. Brightness is measured inside the guess circle when there is one, so draw it on the mode you want to catch. Empty or 0 = show every frame">
-          trigger <input type="number" class="cam-trigger" min="0" placeholder="off"></label>
+          trigger <input type="number" class="cam-trigger" data-key="T" min="0" placeholder="off"></label>
+        <button class="cam-auto-trigger" data-key="Shift+T"
+                title="watch the video for 5 s, then set the trigger to 90% of the brightest frame seen (brightness as the readout next to it measures it: inside the guess circle when there is one)">auto</button>
         <span class="cam-brightness readout"
               title="live beam brightness, counts above background: mean inside the guess circle's bounding square, or the 99th-percentile pixel when no guess circle is set. 'held' = below the trigger, the view is showing the last frame that passed"></span>
       </span>
@@ -109,21 +105,21 @@ export function createCameraBox(device, container, sendCommand) {
         <span class="field"
               title="crop the camera to a region: pick edit (the full sensor is shown, with the current ROI on it), drag the rectangle on the image (its handles resize it, its middle moves it), then apply">
           ROI <span class="segmented cam-roi" role="radiogroup">
-            <label><input type="radio" name="${roiGroup}" value="none"><span>none</span></label>
-            <label><input type="radio" name="${roiGroup}" value="edit"><span>edit</span></label>
-            <label><input type="radio" name="${roiGroup}" value="apply"><span>apply</span></label>
+            <label><input type="radio" name="${roiGroup}" value="none" data-key="Shift+R" aria-label="ROI none"><span>none</span></label>
+            <label><input type="radio" name="${roiGroup}" value="edit" data-key="R" aria-label="ROI edit"><span>edit</span></label>
+            <label><input type="radio" name="${roiGroup}" value="apply" data-key="A" aria-label="ROI apply"><span>apply</span></label>
           </span></span>
       </span>
       <span class="subgroup">
-        <button class="cam-mark" title="add a marker: drag from the circle center to its edge. From two markers on, a list beside the image renames, hides and deletes them">marker ◯</button>
-        <button class="cam-mark-clear" title="delete the marker">✕</button>
-        <button class="cam-guess" title="drag the fit initial guess: center → (x₀, y₀), radius → σ">guess ◯</button>
-        <button class="cam-guess-clear" title="clear the guess circle">✕</button>
+        <button class="cam-mark" data-key="M" title="add a marker: drag from the circle center to its edge. A list beside the image renames, hides and deletes them">marker ◯</button>
+        <button class="cam-mark-clear" data-key="Shift+M" aria-label="delete the marker" title="delete the marker">✕</button>
+        <button class="cam-guess" data-key="U" title="drag the fit initial guess: center → (x₀, y₀), radius → σ">guess ◯</button>
+        <button class="cam-guess-clear" data-key="Shift+U" aria-label="clear the guess" title="clear the guess circle">✕</button>
       </span>
       <span class="subgroup">
-        <button class="cam-copy-figure" title="copy the figure (image, overlays, cross-sections, title) to the clipboard as PNG">copy figure</button>
-        <button class="cam-copy-fit" title="copy the fitted beam radii w_x, w_y (mm, tab-separated) to the clipboard">copy w_x w_y</button>
-        <button class="cam-record-fit" title="append the current fit values to the log">record fit values</button>
+        <button class="cam-copy-figure" data-key="C" title="copy the figure (image, overlays, cross-sections, title) to the clipboard as PNG">copy figure</button>
+        <button class="cam-copy-fit" data-key="W" title="copy the fitted beam radii w_minor, w_major (mm) and their ratio w_major / w_minor, tab-separated, to the clipboard">copy w</button>
+        <button class="cam-record-fit" data-key="V" title="append the current fit values to the log">record fit values</button>
       </span>
       <span class="subgroup cam-video">
         <select class="cam-video-format" title="MP4: 8-bit video. RAW: full-depth frames, uncompressed">
@@ -151,11 +147,9 @@ export function createCameraBox(device, container, sendCommand) {
     snap: container.querySelector('[data-command="snap"]'),
   };
   let isPlaying = true;
-  let onPlayingChange = () => {};   // set once the fit controls exist
 
   function setPlaying(playing) {
     isPlaying = playing;
-    onPlayingChange();
     showPlayToggle(buttons.toggle, playing);
     status.textContent = playing ? 'streaming' : 'paused';
   }
@@ -174,15 +168,35 @@ export function createCameraBox(device, container, sendCommand) {
   // ------------------------------------------------------------- settings
   // Number inputs from the adapter's settings schema. Commit on Enter or
   // focus loss; the input then shows the value the hardware accepted
-  // (delivered as a 'setting_applied' event). Exposure and frame rate also
-  // get a dot to drag along a line (log scale: they span decades) and
-  // :2 / ×2 buttons. On the XIMEA each one moves the other; that arrives as
-  // a 'setting_applied' for the other one, which moves its dot too.
-  const DRAGGABLE = new Set(['exposure', 'framerate']);
+  // (delivered as a 'setting_applied' event). The exposure also gets a dot
+  // to drag along a line (log scale: it spans decades) and :2 / ×2 buttons.
+  // A read-only setting (the frame rate: the most the camera can do at this
+  // exposure and ROI) is text, updated by the same events.
+  const DRAGGABLE = new Set(['exposure']);
   const DRAG_SEND_MS = 100; // at most one command per this while dragging
   const settingsSpan = container.querySelector('.cam-settings');
-  const settingInputs = {}; // name -> { input, decimals, slider }
+  const settingInputs = {}; // name -> { input, decimals, slider } or { text, decimals }
+  // keyboard: the field's key, and the :2 / ×2 keys of the draggable ones
+  const SETTING_KEYS = { exposure: 'E', gain: 'Shift+G' };
+  const STEP_KEYS = { exposure: ['[', ']'] };
   for (const setting of device.settings ?? []) {
+    if (setting.readonly) {
+      const label = document.createElement('span');
+      label.className = 'field cam-readonly';
+      label.textContent = `${setting.label} `;
+      label.title = setting.name === 'framerate'
+        ? 'the most the camera can do at this exposure and ROI' : '';
+      const text = document.createElement('span');
+      text.className = 'cam-readonly-value';
+      text.textContent = setting.value.toFixed(setting.decimals);
+      const unit = document.createElement('span');
+      unit.textContent = setting.unit;
+      unit.className = 'unit';
+      label.append(text, unit);
+      settingInputs[setting.name] = { text, decimals: setting.decimals };
+      settingsSpan.appendChild(label);
+      continue;
+    }
     const label = document.createElement('label');
     label.className = 'field';
     label.textContent = `${setting.label}`;
@@ -193,6 +207,8 @@ export function createCameraBox(device, container, sendCommand) {
     input.step = setting.decimals ? Math.pow(10, -setting.decimals) : 1;
     input.value = setting.value.toFixed(setting.decimals);
     input.dataset.committed = input.value;
+    if (SETTING_KEYS[setting.name]) input.dataset.key = SETTING_KEYS[setting.name];
+    input.setAttribute('aria-label', setting.label);
     const unit = document.createElement('span');
     unit.textContent = setting.unit;
     unit.className = 'unit';
@@ -242,6 +258,8 @@ export function createCameraBox(device, container, sendCommand) {
     half.className = 'cam-step';
     half.textContent = ':2';
     half.title = `halve the ${setting.label}`;
+    half.setAttribute('aria-label', `halve the ${setting.label}`);
+    if (STEP_KEYS[setting.name]) half.dataset.key = STEP_KEYS[setting.name][0];
     const track = document.createElement('span');
     track.className = 'cam-track';
     track.title = `drag to change the ${setting.label} (log scale)`;
@@ -252,6 +270,8 @@ export function createCameraBox(device, container, sendCommand) {
     twice.className = 'cam-step';
     twice.textContent = '×2';
     twice.title = `double the ${setting.label}`;
+    twice.setAttribute('aria-label', `double the ${setting.label}`);
+    if (STEP_KEYS[setting.name]) twice.dataset.key = STEP_KEYS[setting.name][1];
     group.append(half, track, twice);
 
     let dragging = null; // { range, lastSent, pending, timer } while dragging
@@ -278,7 +298,7 @@ export function createCameraBox(device, container, sendCommand) {
     // While dragging, commands go out throttled, and the camera's replies
     // for this setting are ignored until release so the dot doesn't jump
     // back under the pointer. The range is frozen at the press so the scale
-    // holds still when the other setting moves this one's max.
+    // holds still while dragging.
     const flush = () => {
       if (!dragging) return;
       dragging.timer = null;
@@ -325,12 +345,13 @@ export function createCameraBox(device, container, sendCommand) {
     };
   }
 
-  function showAppliedSetting(name, value, max) {
+  function showAppliedSetting(name, value) {
     const entry = settingInputs[name];
     if (!entry) return;
-    // a ceiling that moves with other settings (the XIMEA's frame rate
-    // with its exposure) comes along with the value
-    if (max != null) entry.input.max = max;
+    if (entry.text) {
+      entry.text.textContent = value.toFixed(entry.decimals);
+      return;
+    }
     if (entry.slider?.dragging) return;
     entry.input.value = value.toFixed(entry.decimals);
     entry.input.dataset.committed = entry.input.value;
@@ -354,16 +375,13 @@ export function createCameraBox(device, container, sendCommand) {
   const videoCanvas = makeCanvas('#0e1015');
   const overlay = makeCanvas(null);            // ellipses + circles, on top
   overlay.style.touchAction = 'none';
-  // the intensity strip chart lives to the right of the column strip; it is
-  // a uPlot, so it gets a div rather than a canvas of ours
-  const levelsDiv = document.createElement('div');
-  levelsDiv.className = 'cam-levels-chart';
-  levelsDiv.style.position = 'absolute';
-  levelsDiv.hidden = true;
-  view.appendChild(levelsDiv);
-  // the marker list, shown from two markers on (see "markers" below)
+  // the marker list, shown from the first marker on (see "markers" below)
   const markerPanel = document.createElement('div');
   markerPanel.className = 'cam-markers';
+  // keyboard: K enters the list (see keyboard.js zones)
+  markerPanel.dataset.key = 'K';
+  markerPanel.dataset.keyZone = '';
+  markerPanel.setAttribute('aria-label', 'marker list');
   markerPanel.style.position = 'absolute';
   markerPanel.hidden = true;
   view.appendChild(markerPanel);
@@ -376,12 +394,8 @@ export function createCameraBox(device, container, sendCommand) {
   }
 
   function layout() {
-    // the strip chart is given a minimum width out of the image's share, and
-    // then whatever else is left over — so widening the box grows the chart
-    const showChart = levelsCheck.checked;
     const showMarkers = markerListShown();
-    const reserved = (showChart ? LEVELS_MIN_W + GAP : 0)
-      + (showMarkers ? MARKERS_W + GAP : 0);
+    const reserved = showMarkers ? MARKERS_W + GAP : 0;
     const scale = Math.max(Math.min(
       (view.clientWidth - STRIP - GAP - reserved) / sensorW,
       (view.clientHeight - STRIP - GAP) / sensorH), 0.01);
@@ -394,17 +408,12 @@ export function createCameraBox(device, container, sendCommand) {
     hCanvas.width = w; hCanvas.height = STRIP;
     vCanvas.width = STRIP; vCanvas.height = h;
     overlay.width = w; overlay.height = h;
-    levelsDiv.hidden = !showChart;
     markerPanel.hidden = !showMarkers;
-    let x = w + GAP + STRIP + GAP;
     if (showMarkers) {
-      place(markerPanel, x, STRIP + GAP, MARKERS_W, h);
-      x += MARKERS_W + GAP;
-    }
-    if (showChart) {
-      const chartWidth = Math.max(view.clientWidth - x, LEVELS_MIN_W);
-      place(levelsDiv, x, STRIP + GAP, chartWidth, h);
-      sizeLevelsChart(chartWidth, h);
+      // MARKERS_W is a minimum: the list runs to the box's edge, so long
+      // labels are not clipped
+      const x = w + GAP + STRIP + GAP;
+      place(markerPanel, x, STRIP + GAP, Math.max(view.clientWidth - x, MARKERS_W), h);
     }
     redrawOverlay();
     drawStrips();
@@ -416,6 +425,7 @@ export function createCameraBox(device, container, sendCommand) {
   let fitParams = null;   // last successful fit, sensor px
   let fitCross = null;    // {step, row, col} pixel cuts through the center
   let fitReason = '';
+  let comResult = null;   // newest 'com' event (sensor_x/_y: uncropped px), or null
   // [{id, label, x, y, r, visible, color}] in WHOLE-SENSOR px; the server's
   // 'markers' event is the source of truth
   let markers = device.markers ?? [];
@@ -470,16 +480,32 @@ export function createCameraBox(device, container, sendCommand) {
     ctx.lineWidth = 1;
     if (gridCheck.checked) drawGrid(ctx);
     if (fitParams) {
-      // thin translucent ellipses at 1 sigma and at the beam radius w = 2 sigma
+      // thin translucent ellipses at 1 sigma and at the beam radius w = 2 sigma;
+      // angle_rad is the major axis from +x toward +y, as canvas rotates
       ctx.strokeStyle = COLOR_ELLIPSE;
       const cx = toCss(fitParams.x_0), cy = toCss(fitParams.y_0);
       for (const k of [1, 2]) {
         ctx.beginPath();
-        ctx.ellipse(cx, cy, toCss(k * fitParams.s_x), toCss(k * fitParams.s_y),
-          fitParams.angle, 0, 2 * Math.PI);
+        ctx.ellipse(cx, cy, toCss(k * fitParams.sigma_major),
+          toCss(k * fitParams.sigma_minor), fitParams.angle_rad, 0, 2 * Math.PI);
         ctx.stroke();
       }
       drawCross(ctx, cx, cy, 6);
+    }
+    if (comResult && comResult.valid) {
+      // drawn from the sensor position, so a crop since the frame cannot shift it
+      const cx = toCss(comResult.sensor_x - (roi ? roi.x : 0));
+      const cy = toCss(comResult.sensor_y - (roi ? roi.y : 0));
+      ctx.strokeStyle = COLOR_COM;
+      ctx.lineWidth = 1.5;
+      drawCross(ctx, cx, cy, 9);
+      ctx.lineWidth = 1;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, Math.max(toCss(2 * comResult.sigma_x), 1),
+        Math.max(toCss(2 * comResult.sigma_y), 1), 0, 0, 2 * Math.PI);
+      ctx.stroke();
+      ctx.setLineDash([]);
     }
     for (const m of markers) {
       if (m.visible) drawMarker(ctx, toFrame(m), m.color, m.label);
@@ -544,9 +570,9 @@ export function createCameraBox(device, container, sendCommand) {
       [vCanvas.width * value / levelsMax,
        i * step * vCanvas.height / sensorH]), COLOR_DATA);
     // analytic cuts of the fitted 2D Gaussian along y = y0 and x = x0
-    const sin2 = Math.sin(p.angle) ** 2, cos2 = Math.cos(p.angle) ** 2;
-    const a = cos2 / (2 * p.s_x ** 2) + sin2 / (2 * p.s_y ** 2);
-    const c = sin2 / (2 * p.s_x ** 2) + cos2 / (2 * p.s_y ** 2);
+    const sin2 = Math.sin(p.angle_rad) ** 2, cos2 = Math.cos(p.angle_rad) ** 2;
+    const a = cos2 / (2 * p.sigma_major ** 2) + sin2 / (2 * p.sigma_minor ** 2);
+    const c = sin2 / (2 * p.sigma_major ** 2) + cos2 / (2 * p.sigma_minor ** 2);
     const n = 200;
     const hPoints = [], vPoints = [];
     for (let i = 0; i <= n; i++) {
@@ -564,36 +590,128 @@ export function createCameraBox(device, container, sendCommand) {
   }
 
   // -------------------------------------------------------- the info line
-  // The fitted beam radii are the number people read across the room, so they
-  // get their own oversized span; everything else stays at the usual size.
-  const fitReadout = document.createElement('span');
-  fitReadout.className = 'cam-fit-readout';
+  // The fit as a small table: a label over each value. The beam radii and
+  // their ratio are what people read across the room, so they are large; the
+  // centre, the angle and the fit time follow, small, past a divider. The
+  // cells are built once and only their text changes per fit, so the table
+  // does not flicker or reflow at the fit rate. Guess, ROI and fit messages
+  // stay free text after it.
+  const fitTable = document.createElement('div');
+  fitTable.className = 'cam-fit-table';
+  fitTable.hidden = true;
+  // the centre of mass (its own checkbox, independent of the fit) has its own
+  // cells at the end; each group shows only while it has a result
+  const fitCells = {};
+  const groupCells = {fit: [], com: []};
+  for (const [key, label, unit, kind, group] of [
+    ['minor', 'w_minor', 'mm', 'primary', 'fit'],
+    ['major', 'w_major', 'mm', 'primary', 'fit'],
+    ['ratio', 'major / minor', '', 'primary', 'fit'],
+    ['x', 'x₀', 'px', 'aux first', 'fit'],
+    ['y', 'y₀', 'px', 'aux', 'fit'],
+    ['angle', 'major axis', '', 'aux', 'fit'],
+    ['time', 'fit', 's', 'aux time', 'fit'],
+    ['comWidthX', 'spatial std x', 'mm', 'aux', 'com'],
+    ['comWidthY', 'spatial std y', 'mm', 'aux', 'com'],
+    ['comX', 'CoM x', 'px', 'aux com', 'com'],
+    ['comY', 'CoM y', 'px', 'aux com', 'com'],
+    ['comStdX', 'time std x', 'px', 'aux', 'com'],
+    ['comStdY', 'time std y', 'px', 'aux', 'com'],
+  ]) {
+    const cell = document.createElement('div');
+    cell.className = `cam-fit-cell ${kind}`;
+    groupCells[group].push(cell);
+    const name = document.createElement('span');
+    name.className = 'cam-fit-label';
+    name.textContent = label;
+    const value = document.createElement('span');
+    value.className = 'cam-fit-value';
+    const number = document.createElement('span');
+    value.append(number);
+    if (unit) {
+      const unitSpan = document.createElement('span');
+      unitSpan.className = 'cam-fit-unit';
+      unitSpan.textContent = unit;
+      value.append(unitSpan);
+    }
+    cell.append(name, value);
+    fitTable.append(cell);
+    fitCells[key] = number;
+    if (key.startsWith('comStd')) cell.title = 'how much the centre moved: standard deviation of its position over the last 10 s';
+    if (key.startsWith('comWidth')) cell.title = 'how wide the spot is: intensity-weighted standard deviation of its shape (pixels above the cut). The dashed ellipse is 4 of these across';
+  }
   const infoAux = document.createElement('span');
   infoAux.className = 'cam-info-aux';
-  info.append(fitReadout, infoAux);
+  info.append(fitTable, infoAux);
+  // the same information as one line, for the copied figure's title
+  let infoSummary = '';
+
+  // The fit (utilities/beam_fit.py) reports the beam along its own axes:
+  // w_minor <= w_major, and their ratio (1 = round) is the astigmatism.
+  function fitAxes(p) {
+    return {minor: p.w_minor * pixelMm, major: p.w_major * pixelMm,
+            ratio: p.w_minor > 0 ? p.w_major / p.w_minor : NaN};
+  }
+
+  // a number with fixed decimals, or a dash when the fit did not send it (a
+  // server still running an older fit) - never an exception that leaves the
+  // whole info line unwritten
+  function fixed(value, digits, signed = false) {
+    if (typeof value !== 'number' || !Number.isFinite(value)) return '—';
+    return `${signed && value >= 0 ? '+' : ''}${value.toFixed(digits)}`;
+  }
 
   function updateInfo() {
-    if (fitParams && !fitReason) {
-      const p = fitParams;
-      fitReadout.textContent = `w_x = ${(p.w_x * pixelMm).toFixed(3)} mm, `
-        + `w_y = ${(p.w_y * pixelMm).toFixed(3)} mm`;
+    const summary = [];
+    const showFit = Boolean(fitParams && !fitReason);
+    const showCom = Boolean(comResult && comResult.valid);
+    // each group's cells stay for as long as its checkbox is on, a failed fit
+    // or a frame with no spot only blanking them to dashes: hiding them would
+    // collapse the table, and with it shift the image, at every blink of the mode
+    const fitCellsOn = fitCheck.checked || showFit;
+    const comCellsOn = comCheck.checked || showCom;
+    fitTable.hidden = !fitCellsOn && !comCellsOn;
+    for (const cell of groupCells.fit) cell.hidden = !fitCellsOn;
+    for (const cell of groupCells.com) cell.hidden = !comCellsOn;
+    // the divider before the CoM cells only when there are fit cells before it
+    groupCells.com[0].classList.toggle('first', fitCellsOn);
+    fitCells.comX.textContent = showCom ? fixed(comResult.sensor_x, 2) : '—';
+    fitCells.comY.textContent = showCom ? fixed(comResult.sensor_y, 2) : '—';
+    fitCells.comStdX.textContent = showCom ? fixed(comResult.std_x, 3) : '—';
+    fitCells.comStdY.textContent = showCom ? fixed(comResult.std_y, 3) : '—';
+    fitCells.comWidthX.textContent = showCom ? fixed(comResult.sigma_x * pixelMm, 3) : '—';
+    fitCells.comWidthY.textContent = showCom ? fixed(comResult.sigma_y * pixelMm, 3) : '—';
+    if (!showFit) {
+      for (const key of ['minor', 'major', 'ratio', 'x', 'y', 'angle', 'time']) {
+        fitCells[key].textContent = '—';
+      }
     } else {
-      fitReadout.textContent = '';
+      const p = fitParams, w = fitAxes(p);
+      const angle = `${fixed(p.major_axis_deg, 1, true)}°`;
+      fitCells.minor.textContent = fixed(w.minor, 3);
+      fitCells.major.textContent = fixed(w.major, 3);
+      fitCells.ratio.textContent = fixed(w.ratio, 3);
+      fitCells.x.textContent = fixed(p.x_0, 1);
+      fitCells.y.textContent = fixed(p.y_0, 1);
+      fitCells.angle.textContent = angle;
+      fitCells.time.textContent = fixed(p.time, 2);
+      summary.push(`w_minor = ${fixed(w.minor, 3)} mm, w_major = ${fixed(w.major, 3)} mm, `
+        + `ratio = ${fixed(w.ratio, 3)}`,
+        `x₀ = ${fixed(p.x_0, 1)} px, y₀ = ${fixed(p.y_0, 1)} px, major axis at ${angle}`);
+    }
+    if (showCom) {
+      summary.push(`spatial std = (${fixed(comResult.sigma_x * pixelMm, 3)}, ${fixed(comResult.sigma_y * pixelMm, 3)}) mm, `
+        + `ellipse diameters (4 std) = (${fixed(4 * comResult.sigma_x * pixelMm, 3)}, `
+        + `${fixed(4 * comResult.sigma_y * pixelMm, 3)}) mm`,
+        `CoM = (${fixed(comResult.sensor_x, 2)}, ${fixed(comResult.sensor_y, 2)}) sensor px, `
+        + `time std = (${fixed(comResult.std_x, 3)}, ${fixed(comResult.std_y, 3)}) px`);
     }
 
     const parts = [];
     if (fitReason) parts.push(fitReason);
-    else if (fitParams) {
-      const p = fitParams;
-      parts.push(`x₀ = ${p.x_0.toFixed(1)} px, y₀ = ${p.y_0.toFixed(1)} px, `
-        + `θ = ${p.angle >= 0 ? '+' : ''}${p.angle.toFixed(2)} rad `
-        + `(fit ${p.time.toFixed(2)} s)`);
-    }
-    if (markers.length === 1) {   // two or more are listed beside the image
-      const m = markers[0];
-      parts.push(`${m.label || 'marker'}: (${m.x.toFixed(0)}, ${m.y.toFixed(0)}) `
-        + `sensor px, r = ${m.r.toFixed(1)} px = ${(m.r * pixelMm).toFixed(3)} mm`);
-    }
+    // the CoM values are in the table; its flags (saturated, at the edge) and
+    // why there is no result stay here as text
+    if (comResult && comResult.reason) parts.push(`CoM: ${comResult.reason}`);
     if (guess) {
       parts.push(`guess: (${guess.x.toFixed(0)}, ${guess.y.toFixed(0)}) px, `
         + `σ = ${guess.r.toFixed(1)} px`);
@@ -606,10 +724,8 @@ export function createCameraBox(device, container, sendCommand) {
       parts.push(`ROI edit: ${Math.round(editRect.w)}×${Math.round(editRect.h)}`
         + ` px at (${Math.round(editRect.x)}, ${Math.round(editRect.y)})`);
     }
-    // the leading separator also keeps the copied-figure title readable, since
-    // that is built from info.textContent (both spans concatenated)
-    const aux = parts.join('   |   ');
-    infoAux.textContent = fitReadout.textContent && aux ? `   |   ${aux}` : aux;
+    infoAux.textContent = parts.join('   |   ');
+    infoSummary = [...summary, ...parts].join('   |   ');
   }
 
   // ------------------------------------------------------------------ fit
@@ -617,9 +733,8 @@ export function createCameraBox(device, container, sendCommand) {
   fitCheck.checked = device.fitting ?? false;
   const fitMarkerButton = container.querySelector('.cam-fit-marker');
   function updateFitMarkerButton() {
-    fitMarkerButton.disabled = isPlaying || !fitCheck.checked || !fitParams;
+    fitMarkerButton.disabled = !fitCheck.checked || !fitParams;
   }
-  onPlayingChange = updateFitMarkerButton;
   updateFitMarkerButton();
   fitMarkerButton.onclick = (event) => { event.preventDefault(); addFitMarker(); };
   fitCheck.onchange = () => {
@@ -628,140 +743,50 @@ export function createCameraBox(device, container, sendCommand) {
       .catch((e) => { status.textContent = e.message; });
   };
 
+  // ----------------------------------------------------- centre of mass
+  const comCheck = container.querySelector('.cam-com');
+  const comCutInput = container.querySelector('.cam-com-cut');
+  const comMarkerButton = container.querySelector('.cam-com-marker');
+  function updateComMarkerButton() {
+    comMarkerButton.disabled = !comCheck.checked || !(comResult && comResult.valid);
+  }
+  function showComState(enabled, cut) {
+    comCheck.checked = enabled;
+    if (cut !== undefined && cut !== null) {
+      comCutInput.value = Math.round(cut * 100);
+      comCutInput.dataset.committed = comCutInput.value;
+    }
+    if (!enabled && comResult) {
+      comResult = null;
+      redrawOverlay();
+      updateInfo();
+    }
+    updateComMarkerButton();
+  }
+  showComState(device.com ?? false, device.com_cut ?? 0);
+  comCheck.onchange = () => {
+    sendCommand(device.device_id, comCheck.checked ? 'com_on' : 'com_off')
+      .catch((e) => { status.textContent = e.message; });
+  };
+  const commitComCut = () => {
+    if (comCutInput.value === comCutInput.dataset.committed) return;
+    const percent = parseFloat(comCutInput.value);
+    if (!isFinite(percent) || percent < 0 || percent >= 100) {
+      comCutInput.value = comCutInput.dataset.committed;
+      return;
+    }
+    comCutInput.dataset.committed = comCutInput.value;
+    sendCommand(device.device_id, 'set_com_cut', { value: percent / 100 })
+      .catch((e) => { status.textContent = e.message; });
+  };
+  comCutInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') commitComCut(); });
+  comCutInput.addEventListener('blur', commitComCut);
+  comMarkerButton.onclick = (event) => { event.preventDefault(); addComMarker(); };
+
   // grid is a local display preference only (like the marker circle) — not
   // sent to the server, not shared across viewers.
   const gridCheck = container.querySelector('.cam-grid');
   gridCheck.onchange = () => redrawOverlay();
-
-  // ------------------------------------------------- intensity strip chart
-  // Median / 99th percentile / maximum pixel value over the last 30 s, for
-  // watching the light while something on the bench is changed. The server
-  // measures and keeps the window (it costs CPU there, so like the fit it is
-  // shared by every viewer rather than switched on per browser), and sends
-  // the whole window each time — this side only draws what it is given.
-  const levelsCheck = container.querySelector('.cam-levels');
-  const levelsWindowS = device.levels_window_s ?? 30;
-  let levelsChart = null;
-  let levelsPoints = null;   // newest window received, kept across re-layouts
-
-  function ensureLevelsChart() {
-    if (levelsChart) return levelsChart;
-    const axisStyle = {
-      stroke: '#9aa1b5',
-      font: '11px Consolas, monospace',
-      grid: { stroke: '#252a38' },
-      ticks: { stroke: '#2e3342' },
-    };
-    levelsChart = new uPlot({
-      width: LEVELS_MIN_W,
-      height: 160,
-      // Both axes are pinned. x, so a trace does not stretch sideways while
-      // the first 30 s are still filling up; y to the sensor's full range,
-      // so a height on this chart means the same thing from one session to
-      // the next and saturation is always the top of the box rather than
-      // wherever the last few seconds happened to reach.
-      scales: {
-        x: { time: false, range: [-levelsWindowS, 0] },
-        y: { range: [0, levelsMax] },
-      },
-      series: [
-        { label: 't (s)' },
-        ...LEVELS_SERIES.map((series) => ({
-          label: series.label,
-          stroke: series.stroke,
-          width: 1,
-          points: { show: false },
-          value: (u, v) => (v == null ? '-' : v.toFixed(1)),
-        })),
-      ],
-      axes: [axisStyle, { ...axisStyle, label: 'counts' }],
-      cursor: { drag: { x: false, y: false } },
-      hooks: { draw: [drawLevelsAverages] },
-      // one empty column per series, so this follows LEVELS_SERIES too
-    }, [[0], ...LEVELS_SERIES.map(() => [null])], levelsDiv);
-    return levelsChart;
-  }
-
-  // Mean of the last LEVELS_AVERAGE_S of one series, or null when the window
-  // holds nothing that recent. Averaged over what is actually there, so the
-  // line is honest in the first seconds after the monitor is switched on.
-  function levelsAverage(index) {
-    let sum = 0;
-    let count = 0;
-    for (const point of levelsPoints ?? []) {
-      if (point[0] >= -LEVELS_AVERAGE_S) {
-        sum += point[index];
-        count += 1;
-      }
-    }
-    return count ? sum / count : null;
-  }
-
-  // One dashed line per drawn series, in that series' color, at its recent
-  // mean — the number to read off while a knob is being turned, steadier
-  // than the trace itself. Drawn in a uPlot hook so it survives every
-  // redraw, in canvas pixels like everything else in there.
-  function drawLevelsAverages(chart) {
-    // a hook draws in canvas pixels, where uPlot's own 1px lines and 11px
-    // fonts have already been multiplied by the device ratio — match it, or
-    // this comes out hairline on a HiDPI screen
-    const ratio = uPlot.pxRatio || window.devicePixelRatio || 1;
-    const ctx = chart.ctx;
-    ctx.save();
-    ctx.lineWidth = ratio;
-    ctx.font = `${11 * ratio}px Consolas, monospace`;
-    ctx.textBaseline = 'bottom';
-    const left = chart.bbox.left;
-    const right = left + chart.bbox.width;
-    LEVELS_SERIES.forEach((series, i) => {
-      if (!chart.series[i + 1].show) return;
-      const mean = levelsAverage(series.index);
-      if (mean === null) return;
-      const y = Math.round(chart.valToPos(mean, 'y', true)) + 0.5;
-      ctx.strokeStyle = series.stroke;
-      ctx.fillStyle = series.stroke;
-      ctx.setLineDash([6 * ratio, 4 * ratio]);
-      ctx.beginPath();
-      ctx.moveTo(left, y);
-      ctx.lineTo(right, y);
-      ctx.stroke();
-      ctx.setLineDash([]);
-      ctx.fillText(mean.toFixed(1), left + 4 * ratio, y - 2 * ratio);
-    });
-    ctx.restore();
-  }
-
-  function sizeLevelsChart(width, height) {
-    if (!levelsChart) return;
-    const legend = levelsDiv.querySelector('.u-legend');
-    levelsChart.setSize({
-      width: Math.max(width, 120),
-      height: Math.max(height - (legend ? legend.offsetHeight : 30) - 4, 60),
-    });
-  }
-
-  function drawLevels() {
-    if (!levelsCheck.checked || !levelsPoints) return;
-    const chart = ensureLevelsChart();
-    chart.setData([levelsPoints.map((point) => point[0]),
-                   ...LEVELS_SERIES.map((series) =>
-                     levelsPoints.map((point) => point[series.index]))]);
-  }
-
-  function showLevelsEnabled(enabled) {
-    levelsCheck.checked = enabled;
-    if (!enabled) levelsPoints = null;
-    else ensureLevelsChart();   // before layout(), which sizes it
-    layout();                   // the image gives up / takes back the width
-    drawLevels();
-  }
-
-  levelsCheck.onchange = () => {
-    showLevelsEnabled(levelsCheck.checked);
-    sendCommand(device.device_id,
-                levelsCheck.checked ? 'levels_on' : 'levels_off')
-      .catch((e) => { status.textContent = e.message; });
-  };
 
   // The crop changed: the image is a different frame now, so everything drawn
   // in the old frame's pixels is stale. The guess is the exception — the
@@ -844,6 +869,31 @@ export function createCameraBox(device, container, sendCommand) {
   };
   triggerInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') commitTrigger(); });
   triggerInput.addEventListener('blur', commitTrigger);
+
+  // auto: the server watches every frame for a few seconds and sets the
+  // trigger itself; its 'auto_trigger' events drive the button (every viewer's)
+  const autoTriggerButton = container.querySelector('.cam-auto-trigger');
+  let autoTriggerTimer = null;
+  function showAutoTrigger(event) {
+    clearTimeout(autoTriggerTimer);
+    if (event.state === 'watching') {
+      autoTriggerButton.disabled = true;
+      autoTriggerButton.textContent = `watching ${event.seconds} s`;
+      return;
+    }
+    autoTriggerButton.disabled = false;
+    if (event.state === 'done') {
+      autoTriggerButton.textContent = 'set';
+      status.textContent = `trigger ${event.value}: ${Math.round(100 * event.fraction)}% of the brightest `
+        + `(${event.brightest}) of ${event.frames} frames`;
+    } else {
+      autoTriggerButton.textContent = 'failed';
+      status.textContent = `auto trigger: ${event.message}`;
+    }
+    autoTriggerTimer = setTimeout(() => { autoTriggerButton.textContent = 'auto'; }, 2000);
+  }
+  autoTriggerButton.onclick = () => sendCommand(device.device_id, 'auto_trigger')
+    .catch((e) => { status.textContent = e.message; });
 
   // ------------------------------------------------------------------ ROI
   // Three states as radio buttons: no crop, editing the rectangle, cropped.
@@ -1076,7 +1126,7 @@ export function createCameraBox(device, container, sendCommand) {
       ctx.setLineDash([]);
       ctx.beginPath();
       ctx.ellipse(toCss(circle.x), toCss(circle.y), toCss(circle.ellipse.a),
-        toCss(circle.ellipse.b), circle.ellipse.angle, 0, 2 * Math.PI);
+        toCss(circle.ellipse.b), -circle.ellipse.angle, 0, 2 * Math.PI);   // stored negated
       ctx.stroke();
       drawCross(ctx, toCss(circle.x), toCss(circle.y), 5);
     } else drawCircle(ctx, circle, color, false);
@@ -1105,8 +1155,16 @@ export function createCameraBox(device, container, sendCommand) {
     return `M${n}`;
   }
 
+  // a new marker opens its name for typing at once (Enter keeps it)
+  function addAndRename(marker) {
+    sendMarkers([...markers, marker]);
+    const row = [...markerPanel.querySelectorAll('.cam-marker-row')]
+      .find((r) => r.dataset.markerId === marker.id);
+    if (row) editZoneRow(row);
+  }
+
   function addMarker(circle) {
-    sendMarkers([...markers, {
+    addAndRename({
       id: `m${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
       label: nextMarkerLabel(),
       x: circle.x + (roi ? roi.x : 0),
@@ -1114,24 +1172,41 @@ export function createCameraBox(device, container, sendCommand) {
       r: circle.r,
       visible: true,
       color: nextMarkerColor(),
-    }]);
+    });
   }
 
   // the current fit as a marker: its 2 std ellipse (= the beam radius w)
   function addFitMarker() {
-    if (isPlaying || !fitCheck.checked || !fitParams) return;
+    if (!fitCheck.checked || !fitParams) return;
     const p = fitParams;
-    const a = 2 * p.s_x, b = 2 * p.s_y;
-    sendMarkers([...markers, {
+    const a = p.w_major, b = p.w_minor;
+    addAndRename({
       id: `m${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
       label: nextMarkerLabel(),
       x: p.x_0 + (roi ? roi.x : 0),
       y: p.y_0 + (roi ? roi.y : 0),
       r: (a + b) / 2,
-      ellipse: {a, b, angle: p.angle},
+      // stored with the old fit's sign, so markers saved before still draw
+      // right: the `a` axis lies at MINUS angle (see drawMarker)
+      ellipse: {a, b, angle: -p.angle_rad},
       visible: true,
       color: nextMarkerColor(),
-    }]);
+    });
+  }
+
+  // the current centre of mass as a marker: a circle of its 2σ moments radius
+  function addComMarker() {
+    if (!comCheck.checked || !comResult || !comResult.valid) return;
+    const c = comResult;
+    addAndRename({
+      id: `m${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
+      label: nextMarkerLabel(),
+      x: c.sensor_x,
+      y: c.sensor_y,
+      r: Math.max(c.sigma_x + c.sigma_y, 3),   // = mean of the 2σ semi-axes
+      visible: true,
+      color: nextMarkerColor(),
+    });
   }
 
   function sendMarkers(list) {
@@ -1140,7 +1215,7 @@ export function createCameraBox(device, container, sendCommand) {
       .catch((e) => { status.textContent = e.message; });
   }
 
-  function markerListShown() { return markers.length >= 2; }
+  function markerListShown() { return markers.length >= 1; }
 
   function showMarkers(list) {
     const wasShown = markerListShown();
@@ -1181,11 +1256,14 @@ export function createCameraBox(device, container, sendCommand) {
       const row = document.createElement('div');
       row.className = 'cam-marker-row';
       row.classList.toggle('is-hidden', !m.visible);
+      row.dataset.zoneRow = '';
+      row.dataset.markerId = m.id;
 
       const visible = document.createElement('input');
       visible.type = 'checkbox';
       visible.checked = m.visible;
       visible.title = 'show or hide this marker';
+      visible.dataset.rowToggle = '';
       visible.onchange = () => updateMarker(m.id, {visible: visible.checked});
 
       const dot = document.createElement('span');
@@ -1197,6 +1275,7 @@ export function createCameraBox(device, container, sendCommand) {
       label.className = 'cam-marker-label';
       label.value = m.label;
       label.maxLength = 40;
+      label.dataset.rowRename = '';
       label.title = `(${m.x.toFixed(0)}, ${m.y.toFixed(0)}) sensor px, `
         + `r = ${(m.r * pixelMm).toFixed(3)} mm — click to rename`;
       label.onkeydown = (event) => {
@@ -1218,6 +1297,7 @@ export function createCameraBox(device, container, sendCommand) {
       remove.className = 'cam-marker-delete';
       remove.textContent = '✕';
       remove.title = 'delete this marker';
+      remove.dataset.rowDelete = '';
       remove.onclick = () => sendMarkers(markers.filter((x) => x.id !== m.id));
 
       row.append(visible, dot, label, where, remove);
@@ -1226,18 +1306,19 @@ export function createCameraBox(device, container, sendCommand) {
 
     const footer = document.createElement('div');
     footer.className = 'cam-markers-footer';
-    const footerButton = (text, title, onclick) => {
+    const footerButton = (text, title, onclick, key) => {
       const button = document.createElement('button');
       button.textContent = text;
       button.title = title;
+      button.dataset.key = key;
       button.onclick = onclick;
       footer.appendChild(button);
       return button;
     };
     footerButton('all on', 'show every marker',
-                 () => sendMarkers(markers.map((m) => ({...m, visible: true}))));
+                 () => sendMarkers(markers.map((m) => ({...m, visible: true}))), 'A');
     footerButton('all off', 'hide every marker',
-                 () => sendMarkers(markers.map((m) => ({...m, visible: false}))));
+                 () => sendMarkers(markers.map((m) => ({...m, visible: false}))), 'Z');
     // two clicks, so one stray click cannot wipe a session's markers
     const clearAll = footerButton('clear all', 'delete every marker (click twice)',
       () => {
@@ -1253,16 +1334,27 @@ export function createCameraBox(device, container, sendCommand) {
           clearAll.textContent = 'clear all';
           clearAll.classList.remove('armed');
         }, 3000);
-      });
+      }, 'X');
 
     // the file windows open on the lab PC, so these wait for them
     const saveButton = footerButton('save…', 'save the markers to a file (a window opens on the lab PC)',
-      () => saveMarkers());
+      () => saveMarkers(), 'S');
     const openButton = footerButton('open…', 'load markers from a file, replacing or adding to these (asks first)',
-      () => openMarkersDialog());
+      () => openMarkersDialog(), 'O');
     saveButton.disabled = openButton.disabled = markerFileBusy;
 
-    markerPanel.append(list, footer);
+    // two or more markers shown: how far the last one sits from the one before it
+    const shown = markers.filter((m) => m.visible);
+    const diff = document.createElement('div');
+    diff.className = 'cam-markers-diff';
+    if (shown.length >= 2) {
+      const a = shown[shown.length - 2], b = shown[shown.length - 1];
+      const dx = b.x - a.x, dy = b.y - a.y;
+      diff.textContent = `diff = (${dx.toFixed(0)}, ${dy.toFixed(0)}) px`;
+    }
+    diff.hidden = shown.length < 2;
+
+    markerPanel.append(list, diff, footer);
   }
   showMarkers(markers);
 
@@ -1358,9 +1450,20 @@ export function createCameraBox(device, container, sendCommand) {
     // one PNG laid out like the box: title + info line, row cross-section
     // strip, image with overlays, column strip — at on-screen resolution
     const width = overlay.width, height = overlay.height;
-    const titleHeight = 40;
+    const infoFont = '11px Consolas, monospace';
     const figure = document.createElement('canvas');
     figure.width = width + GAP + STRIP;
+    // the info line wraps between its parts, so a narrow image does not cut it
+    const measure = figure.getContext('2d');
+    measure.font = infoFont;
+    const infoLines = [''];
+    for (const part of infoSummary.split('   |   ')) {
+      const last = infoLines.length - 1;
+      const joined = infoLines[last] ? `${infoLines[last]}   |   ${part}` : part;
+      if (!infoLines[last] || measure.measureText(joined).width <= figure.width - 8) infoLines[last] = joined;
+      else infoLines.push(part);
+    }
+    const titleHeight = 26 + 14 * infoLines.length;
     figure.height = titleHeight + STRIP + GAP + height;
     const ctx = figure.getContext('2d');
     ctx.fillStyle = '#1a1d26';
@@ -1369,8 +1472,8 @@ export function createCameraBox(device, container, sendCommand) {
     ctx.font = 'bold 13px system-ui, sans-serif';
     ctx.fillText(`${device.label} — ${new Date().toLocaleString()}`, 4, 16);
     ctx.fillStyle = '#939aae';
-    ctx.font = '11px Consolas, monospace';
-    ctx.fillText(info.textContent, 4, 32);
+    ctx.font = infoFont;
+    infoLines.forEach((line, i) => ctx.fillText(line, 4, 32 + 14 * i));
     ctx.fillStyle = '#14161d';
     ctx.fillRect(0, titleHeight, width, STRIP);
     ctx.fillRect(width + GAP, titleHeight + STRIP + GAP, STRIP, height);
@@ -1408,8 +1511,8 @@ export function createCameraBox(device, container, sendCommand) {
       status.textContent = 'no fit result to copy — enable the fit first';
       return;
     }
-    const text = `${(fitParams.w_x * pixelMm).toFixed(4)}\t`
-      + `${(fitParams.w_y * pixelMm).toFixed(4)}`;
+    const w = fitAxes(fitParams);
+    const text = `${fixed(w.minor, 4)}\t${fixed(w.major, 4)}\t${fixed(w.ratio, 4)}`;
     try {
       await navigator.clipboard.writeText(text);
     } catch {
@@ -1421,7 +1524,7 @@ export function createCameraBox(device, container, sendCommand) {
       document.execCommand('copy');
       scratch.remove();
     }
-    status.textContent = `copied: w_x, w_y = ${text.replace('\t', ', ')} mm`;
+    status.textContent = `copied: w_minor, w_major [mm], ratio = ${text.replaceAll('\t', ', ')}`;
   };
 
   container.querySelector('.cam-record-fit').onclick = () => {
@@ -1429,10 +1532,11 @@ export function createCameraBox(device, container, sendCommand) {
       status.textContent = 'no fit result to record — enable the fit first';
       return;
     }
-    const p = fitParams;
-    const text = `${device.label}: x0=${p.x_0.toFixed(1)} px, y0=${p.y_0.toFixed(1)} px, `
-      + `w_x=${(p.w_x * pixelMm).toFixed(3)} mm, w_y=${(p.w_y * pixelMm).toFixed(3)} mm, `
-      + `theta=${p.angle.toFixed(2)} rad`;
+    const p = fitParams, w = fitAxes(p);
+    const text = `${device.label}: x0=${fixed(p.x_0, 1)} px, y0=${fixed(p.y_0, 1)} px, `
+      + `w_minor=${fixed(w.minor, 3)} mm, w_major=${fixed(w.major, 3)} mm, `
+      + `ratio=${fixed(w.ratio, 3)}, `
+      + `major axis at ${fixed(p.major_axis_deg, 1)} deg`;
     logEntry(text);
     status.textContent = 'recorded fit values to the log';
   };
@@ -1509,13 +1613,17 @@ export function createCameraBox(device, container, sendCommand) {
       if (event.type === 'status') setPlaying(event.playing);
       else if (event.type === 'video') showVideo(event);
       else if (event.type === 'setting_applied') {
-        showAppliedSetting(event.name, event.value, event.max);
+        showAppliedSetting(event.name, event.value);
       }
       else if (event.type === 'fit_status') {
         fitCheck.checked = event.enabled;
         if (!event.enabled) clearFitDisplay();
         updateFitMarkerButton();
+        updateInfo();  // the fit cells come and go with the checkbox
       } else if (event.type === 'fit') {
+        // the server also fits for others (the analysis box, the aligner)
+        // while this box's checkbox is off: shown only when it is on
+        if (!fitCheck.checked) return;
         if (event.success) {
           fitParams = event.params;
           fitCross = event.cross ?? null;
@@ -1529,6 +1637,16 @@ export function createCameraBox(device, container, sendCommand) {
         redrawOverlay();
         drawStrips();
         updateInfo();
+      } else if (event.type === 'com_status') {
+        showComState(event.enabled, event.cut);
+        updateInfo();  // the CoM cells come and go with the checkbox
+      } else if (event.type === 'com') {
+        if (comCheck.checked) {
+          comResult = event;
+          updateComMarkerButton();
+          redrawOverlay();
+          updateInfo();
+        }
       } else if (event.type === 'guess') {
         guess = event.guess
           ? { x: event.guess.x_0, y: event.guess.y_0, r: event.guess.sigma } : null;
@@ -1536,11 +1654,6 @@ export function createCameraBox(device, container, sendCommand) {
         updateInfo();
       } else if (event.type === 'markers') {
         showMarkers(event.markers);
-      } else if (event.type === 'levels_status') {
-        showLevelsEnabled(event.enabled);
-      } else if (event.type === 'levels') {
-        levelsPoints = event.points ?? [];
-        drawLevels();
       } else if (event.type === 'roi') {
         applyRoiState(event.roi, event.sensor_shape, event.sensor_full);
         showVideoEstimate();   // the RAW size depends on the frame size
@@ -1553,6 +1666,8 @@ export function createCameraBox(device, container, sendCommand) {
         paintBrightness();
       } else if (event.type === 'fit_threshold') {
         showThreshold(event.value);
+      } else if (event.type === 'auto_trigger') {
+        showAutoTrigger(event);
       } else if (event.type === 'error') {
         status.textContent = `error: ${event.message}`;
       }
@@ -1575,9 +1690,8 @@ export function createCameraBox(device, container, sendCommand) {
       guess = describe.guess
         ? { x: describe.guess.x_0, y: describe.guess.y_0, r: describe.guess.sigma } : null;
       showThreshold(describe.fit_threshold ?? 0);
+      showComState(describe.com ?? false, describe.com_cut ?? 0);
       showMarkers(describe.markers ?? []);
-      levelsPoints = describe.levels_points ?? null;
-      showLevelsEnabled(describe.levels ?? false);
       for (const setting of describe.settings ?? []) {
         showAppliedSetting(setting.name, setting.value);
       }
@@ -1588,14 +1702,11 @@ export function createCameraBox(device, container, sendCommand) {
   });
 
   showRoiState();
-  levelsPoints = device.levels_points ?? null;
-  showLevelsEnabled(device.levels ?? false);
   updateInfo();
 
   return function cleanup() {
     stream.close();
     closeMarkerDialog();
     resizeObserver.disconnect();
-    if (levelsChart) levelsChart.destroy();
   };
 }

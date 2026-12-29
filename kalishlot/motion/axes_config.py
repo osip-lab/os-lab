@@ -67,6 +67,41 @@ AXES = {
         'limits': AxisLimits(min=0.0, max=75.0, max_step=0.5, max_slew=5.0, settle_s=0.0,
                              vibration_settle_s=0.0),
     },
+    # Four Standard Picomotors on channels 1-4 of a New Focus 8742 (s/n 103147, firmware 3.04,
+    # USB). Open loop: position = the controller's step counter, which restarts at 0 at power-up
+    # wherever the motor is, and the knobs are also turned by hand. So the axes are relative
+    # (AxisInfo.absolute=False): min/max are the travel allowed per alignment run (or per jog-box
+    # move) from where it started, not positions. Steps are < 30 nm (manual), backwards steps
+    # differ in size.
+    # motor_type: the controller's detection read 'none' on channels 2-4 although their
+    # motors move (2026-11-23), so the type is declared and set on open (never moves).
+    # PLACEHOLDER travel (2026-11-23): +-10000 steps (~+-0.3 mm) per run until the elements they drive
+    # and their travel are known; 200-step ramp pieces at the controller's 2000 steps/s.
+    # Rename the axes once it is known what they move.
+    'picomotor_ch1': {
+        'driver': 'newport_8742', 'address': 'usb:103147',
+        'options': {'channel': 1, 'motor_type': 'Standard'},
+        'limits': AxisLimits(min=-10000, max=10000, max_step=200, max_slew=2000, settle_s=0.0,
+                             vibration_settle_s=0.0),
+    },
+    'picomotor_ch2': {
+        'driver': 'newport_8742', 'address': 'usb:103147',
+        'options': {'channel': 2, 'motor_type': 'Standard'},
+        'limits': AxisLimits(min=-10000, max=10000, max_step=200, max_slew=2000, settle_s=0.0,
+                             vibration_settle_s=0.0),
+    },
+    'picomotor_ch3': {
+        'driver': 'newport_8742', 'address': 'usb:103147',
+        'options': {'channel': 3, 'motor_type': 'Standard'},
+        'limits': AxisLimits(min=-10000, max=10000, max_step=200, max_slew=2000, settle_s=0.0,
+                             vibration_settle_s=0.0),
+    },
+    'picomotor_ch4': {
+        'driver': 'newport_8742', 'address': 'usb:103147',
+        'options': {'channel': 4, 'motor_type': 'Standard'},
+        'limits': AxisLimits(min=-10000, max=10000, max_step=200, max_slew=2000, settle_s=0.0,
+                             vibration_settle_s=0.0),
+    },
 }
 
 # Optimization order: the loop works on TIERS[0] alone, then TIERS[0] + TIERS[1], ...

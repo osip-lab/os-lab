@@ -6,9 +6,10 @@
 // Analyses on the paused snapshot (sidebands NA, pairs df/FSR, ...) are NOT
 // implemented here: they are extension modules driven by the analysis host
 // (extensions/host.js + registry.js — see kalishlot/ADDING_ANALYSES.md).
-// The time axis zooms with the mouse wheel over the chart (x only - the y
+// The time axis zooms with Ctrl + mouse wheel over the chart (x only - the y
 // axes belong to the fixed y-lim / positive only controls); double-click
-// zooms back out. While paused, the zoomed span is fetched from the
+// zooms back out. The wheel alone scrolls the page, so scrolling past the
+// box does not zoom it. While paused, the zoomed span is fetched from the
 // server's full-resolution snapshot (command view_region), so zooming shows
 // real detail rather than a magnified envelope. The zoom is this viewer's
 // alone.
@@ -455,7 +456,7 @@ export function createPicoScopeBox(device, container, sendCommand) {
     attachTriggerDrag(chart); // before the analysis host's own pointer handlers
     chart.over.addEventListener('wheel', onWheel, { passive: false });
     chart.over.addEventListener('dblclick', resetZoom);
-    chart.over.title = 'mouse wheel: zoom the time axis · double-click: zoom out';
+    chart.over.title = 'Ctrl + mouse wheel: zoom the time axis · double-click: zoom out';
     analysisHost.attachChart(chart);
   }
   buildChart();
@@ -528,7 +529,11 @@ export function createPicoScopeBox(device, container, sendCommand) {
   const MIN_SPAN_SAMPLES = 20;  // the deepest zoom, in samples
 
   function onWheel(event) {
-    event.preventDefault(); // the wheel zooms here, it does not scroll the page
+    // the wheel alone scrolls the page past the box; Ctrl (also a trackpad
+    // pinch, which the browser reports as Ctrl + wheel) zooms, and the
+    // browser's own Ctrl + wheel page zoom is held back here
+    if (!event.ctrlKey) return;
+    event.preventDefault();
     const [min, max] = xView ?? [-windowSeconds, 0];
     const t = chart.posToVal(event.offsetX, 'x'); // stays under the cursor
     const pixels = event.deltaY * (event.deltaMode === 1 ? 33 : 1); // lines

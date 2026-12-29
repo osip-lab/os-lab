@@ -38,7 +38,7 @@ def start_server():
     # a private layout: the real one must neither be restored (it would open
     # the lab's cameras) nor overwritten by this run
     server.LAYOUT_PATH = Path(tempfile.mkdtemp()) / 'layout.json'
-    server.layout.update({'devices': [], 'boxes': {}})
+    server.layout.update({'devices': [], 'boxes': {}, 'names': {}})
     from server import app
     config = uvicorn.Config(app, host=HOST, port=PORT, log_level='warning')
     server = uvicorn.Server(config)
@@ -113,9 +113,9 @@ async def check_stream(device_id):
         assert event['enabled'] is True
         event = await wait_event(socket, 'fit')
         assert event['success'], event
-        assert abs(event['params']['s_x'] - 60) < 6, event['params']
+        assert abs(event['params']['sigma_major'] - 60) < 6, event['params']
         assert len(event['cross']['row']) > 100
-        print(f"fit event ok: s_x = {event['params']['s_x']:.1f} px "
+        print(f"fit event ok: sigma_major = {event['params']['sigma_major']:.1f} px "
               f"(expected 60)")
 
         # guess circle: broadcast to all viewers, then a refit with it
@@ -159,104 +159,6 @@ async def check_stream(device_id):
         event = await wait_event(socket, 'fit_status')
         assert event['enabled'] is False
         print('fit_off ok')
-
-
-async def wait_levels(socket, accept, what, timeout=20):
-    """Read 'levels' events until one satisfies `accept(points)`.
-
-    The socket may still hold events built before whatever just changed, so
-    a test that looks at only the next one reads the past.
-    """
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        event = await wait_event(socket, 'levels')
-        if event['points'] and accept(event['points']):
-            return event
-    raise AssertionError(f'timed out waiting for {what}')
-
-
-async def check_levels(device_id):
-    """The intensity monitor: median / p99 / max over a rolling window."""
-    uri = f'ws://{HOST}:{PORT}/ws/devices/{device_id}'
-    async with websockets.connect(uri) as socket:
-        def command(name, args=None):
-            api(f'/api/devices/{device_id}/command', 'POST',
-                {'name': name, 'args': args or {}})
-
-        command('levels_on')
-        event = await wait_event(socket, 'levels_status')
-        assert event['enabled'] is True
-
-        event = await wait_event(socket, 'levels')
-        assert event['window_s'] == 30.0, event
-        assert event['points'], 'no points in the first levels event'
-        age, median, p99, maximum = event['points'][-1]
-        # the synthetic beam sits on a background of 100 with sigma-30 noise,
-        # and peaks at 100 + 1500 * exposure/3000 (exposure is 5000 by now)
-        assert -1.0 <= age <= 0.0, f'newest point is {age} s old'
-        assert 50 < median < 150, f'median {median} is not the background'
-        assert p99 > median, f'p99 {p99} must be above the median {median}'
-        assert maximum >= p99, f'max {maximum} must be at least p99 {p99}'
-        assert maximum > 1000, f'max {maximum} misses the beam'
-        print(f'levels ok: median={median}, p99={p99}, max={maximum}')
-
-        # the window really accumulates. Events already in flight still carry
-        # the shorter windows they were built with, so read on until one is
-        # more than a second deep rather than trusting the next one.
-        event = await wait_levels(socket, lambda points: points[0][0] <= -1.0,
-                                  'the window to fill past 1 s')
-        assert all(-30.0 <= p[0] <= 0.0 for p in event['points']), \
-            'a point outside the 30 s window'
-        assert len(event['points']) >= 8, \
-            f'only {len(event["points"])} points in a second, expected ~10'
-        print(f'window ok: {len(event["points"])} points, oldest '
-              f'{event["points"][0][0]:.1f} s')
-
-        # describe() carries the window, so a re-attaching viewer draws at once
-        described = next(d for d in api('/api/devices')
-                         if d['device_id'] == device_id)
-        assert described['levels'] is True, described['levels']
-        assert len(described['levels_points']) > 1, described['levels_points']
-
-        # cropping changes which pixels are measured: the trace starts over
-        command('set_roi', {'x': 0, 'y': 0, 'width': 256, 'height': 256})
-        await wait_event(socket, 'roi')
-        await wait_levels(socket, lambda points: points[0][0] > -1.0,
-                          'the ROI change to clear the history')
-        print('roi clears the history ok')
-        command('clear_roi')
-        await wait_event(socket, 'roi')
-
-        command('levels_off')
-        event = await wait_event(socket, 'levels_status')
-        assert event['enabled'] is False
-        described = next(d for d in api('/api/devices')
-                         if d['device_id'] == device_id)
-        assert 'levels_points' not in described, 'history kept after levels_off'
-        print('levels_off ok (history dropped)')
-
-
-def check_levels_window():
-    """A point older than the window is never reported.
-
-    The ring is trimmed when a frame arrives, so on a paused camera nothing
-    trims it — and its points must still age off the chart, whose x axis
-    means "seconds ago".
-    """
-    from adapters.camera_levels import CameraLevelsMixin
-
-    class BareMonitor(CameraLevelsMixin):
-        def emit(self, event):
-            pass
-
-    monitor = BareMonitor()
-    monitor._init_levels()
-    now = time.monotonic()
-    monitor._levels = [(now - 45.0, 1.0, 2.0, 3), (now - 10.0, 4.0, 5.0, 6)]
-    points = monitor.levels_event()['points']
-    assert len(points) == 1, f'expected the 45 s-old point dropped, got {points}'
-    assert points[0][1] == 4.0, points
-    print('levels window ok (nothing older than 30 s is ever reported)')
 
 
 def check_streamer_roi():
@@ -476,54 +378,6 @@ async def check_close_notification(device_id):
         except websockets.exceptions.ConnectionClosed as closed:
             code = closed.rcvd.code if closed.rcvd else None
             assert code == 4004, f'expected close code 4004, got {code}'
-
-
-def check_exposure_rate():
-    """Exposure and frame rate following each other (XIMEA box), against a
-    simulated camera: the rate it can keep is capped by readout, and by the
-    exposure plus a fixed overhead - which the helpers must find by asking,
-    not know."""
-    from adapters.exposure_rate import exposure_for_rate, rate_for_exposure
-
-    class Camera:
-        OVERHEAD_US, READOUT_CAP_HZ = 50.0, 500.0
-
-        def __init__(self):
-            self._exposure, self._rate = 50000.0, 10.0
-
-        @property
-        def exposure_us(self):
-            return self._exposure
-
-        @exposure_us.setter
-        def exposure_us(self, value):
-            self._exposure = min(max(value, 10.0), 1e6)
-
-        @property
-        def frame_rate_limits_hz(self):
-            return 1.0, min(self.READOUT_CAP_HZ,
-                            1e6 / (self._exposure + self.OVERHEAD_US))
-
-        @property
-        def frame_rate_hz(self):
-            return min(self._rate, self.frame_rate_limits_hz[1])
-
-        @frame_rate_hz.setter
-        def frame_rate_hz(self, value):
-            self._rate = min(max(value, 1.0), self.frame_rate_limits_hz[1])
-
-    camera = Camera()
-    exposure_for_rate(camera, 100)          # from a 50 ms exposure
-    assert abs(camera.frame_rate_hz - 100) < 1e-6, camera.frame_rate_hz
-    assert 9940 <= camera.exposure_us <= 9950, camera.exposure_us
-    rate_for_exposure(camera, 20000)
-    assert camera.exposure_us == 20000
-    assert abs(camera.frame_rate_hz - 1e6 / 20050) < 1e-6, camera.frame_rate_hz
-    exposure_for_rate(camera, 2000)         # beyond the readout cap
-    assert abs(camera.frame_rate_hz - 500) < 1e-6, camera.frame_rate_hz
-    assert 1940 <= camera.exposure_us <= 1950, camera.exposure_us
-    print('exposure and frame rate follow each other ok '
-          '(100 Hz -> 9.95 ms, 20 ms -> 49.9 Hz, 2 kHz -> capped at 500)')
 
 
 def check_picoscope_rigid_envelope():
@@ -868,7 +722,7 @@ def check_layout():
     try:
         with tempfile.TemporaryDirectory() as tmp:
             server.LAYOUT_PATH = Path(tmp) / 'layout.json'
-            server.layout.update({'devices': [], 'boxes': {}})
+            server.layout.update({'devices': [], 'boxes': {}, 'names': {}})
             server.devices.clear()
 
             device = api('/api/devices', 'POST',
@@ -892,6 +746,16 @@ def check_layout():
                 assert error.code == 400
             else:
                 raise AssertionError('an incomplete box should be refused')
+
+            # box names: kept, trimmed, shown in /api/devices, empty removes
+            assert api('/api/layout/names', 'PUT', {
+                'device_id': device_id, 'name': '  Near camera '})['name'] == 'Near camera'
+            assert api('/api/layout')['names'] == {device_id: 'Near camera'}
+            listed = {d['device_id']: d['name'] for d in api('/api/devices')}
+            assert listed == {device_id: 'Near camera', 'dummy_camera:second': ''}, listed
+            api('/api/layout/names', 'PUT', {'device_id': 'dummy_camera:second', 'name': 'x'})
+            api('/api/layout/names', 'PUT', {'device_id': 'dummy_camera:second', 'name': ' '})
+            assert api('/api/layout')['names'] == {device_id: 'Near camera'}
 
             # the idle shutdown closes the devices but keeps the layout
             server.close_all_devices()
@@ -939,8 +803,10 @@ def check_camera_restore_order():
         'settings': {'exposure': 5914.0, 'gain': 5.0, 'framerate': 167.3},
         'roi': {'x': 832, 'y': 890, 'width': 476, 'height': 468}})
     assert calls[0] == 'roi', calls
-    assert set(calls[1:]) == {'exposure', 'gain', 'framerate'}, calls
-    print('camera restore order ok (ROI before exposure and rate)')
+    # the frame rate is only shown, so an old saved one is not put back
+    assert set(calls[1:]) == {'exposure', 'gain'}, calls
+    print('camera restore order ok (ROI before exposure; shown frame rate '
+          'not restored)')
 
 
 def check_synced_pipeline_show():
@@ -1078,6 +944,14 @@ def check_motion_axes():
     moves (range, freeze, busy, E-stop), background move events, close holds.
     The body lives in test_motion_axes.py so it also runs without websockets."""
     from test_motion_axes import run
+    run()
+
+
+def check_camera_com():
+    """Camera centre of mass: accuracy, robustness (hot pixels, cut, edges),
+    speed, and the adapter pipeline on the dummy camera. The body lives in
+    test_camera_com.py so it also runs without websockets."""
+    from test_camera_com import run
     run()
 
 
@@ -1352,6 +1226,11 @@ def main():
         assert again['existing'] is True
         print('reopen attaches to existing device ok')
 
+        left = api('/api/device-types/dummy_camera/available')
+        assert [d['address'] for d in left] == \
+            [d['address'] for d in available[1:]], left
+        print('an open device is no longer offered to add ok')
+
         # Start from the whole sensor. The ROI is persisted like any other
         # setting, so a run that died before its clean-up would otherwise
         # hand the next run a cropped camera — and the fit checks below
@@ -1360,10 +1239,6 @@ def main():
             {'name': 'clear_roi', 'args': {}})
 
         asyncio.run(check_stream(device_id))
-        # before check_roi: that one deliberately leaves an ROI behind for
-        # the persistence check, and the beam orbits outside it
-        asyncio.run(check_levels(device_id))
-        check_levels_window()
         asyncio.run(check_roi(device_id))
         check_streamer_roi()
 
@@ -1398,7 +1273,7 @@ def main():
         check_camera_restore_order()
         check_camera_markers()
         check_motion_axes()
-        check_exposure_rate()
+        check_camera_com()
         asyncio.run(check_loans(available[0]['address']))
         asyncio.run(check_idle_watchdog(available[0]['address']))
 

@@ -21,6 +21,11 @@ class AxisInfo:
     closed_loop: bool = False   # the readback is a real sensor (encoder, strain gauge),
                                 # not just the last command echoed back
     can_home: bool = False      # home() finds an absolute reference
+    absolute: bool = True       # the position is tied to the hardware (sensor, limit switch,
+                                # home, a voltage), so [min, max] is a real range. False: the
+                                # position is a counter from an arbitrary zero (an open-loop
+                                # stepper counted since power-up), so SafeAxis reads [min, max]
+                                # as travel from where the current run started
 
 
 class Axis(ABC):

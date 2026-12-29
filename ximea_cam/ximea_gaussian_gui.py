@@ -470,7 +470,8 @@ class XimeaCamControlWidget(QGroupBox):
     @pyqtSlot(dict)
     def on_scanned(self, info):
         self.combo_sn.clear()
-        self.combo_sn.addItems(info.get("serial_numbers", []))
+        sns = list(map(lambda x: x.decode('utf-8'), info['serial_numbers']))
+        self.combo_sn.addItems(sns)
 
 
 class GaussianFitterWidget(QGroupBox):

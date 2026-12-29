@@ -35,6 +35,11 @@ class VirtualAxis:
     def ready_at(self):
         return max(a.ready_at for a, _ in self.components)
 
+    def start_run(self, who):
+        for axis, c in self.components:
+            if c:
+                axis.start_run(who)
+
     def check_delta(self, delta):
         """Raise SafetyError if any component would refuse. Moves nothing."""
         for axis, c in self.components:

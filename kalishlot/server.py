@@ -41,6 +41,9 @@ from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+import crash_log
+from adapters.aligner import AlignerAdapter
+from adapters.analysis import AnalysisAdapter
 from adapters.basler import BaslerCameraAdapter
 from adapters.dummy_camera import DummyCameraAdapter
 from adapters.live_measure import LiveMeasureAdapter
@@ -51,7 +54,7 @@ from adapters.synced_pipeline import SyncedPipelineAdapter
 
 _ADAPTERS = [DummyCameraAdapter, BaslerCameraAdapter,
              RigolDGAdapter, PicoScopeAdapter, SyncedPipelineAdapter,
-             MotionAxesAdapter, LiveMeasureAdapter]
+             MotionAxesAdapter, LiveMeasureAdapter, AlignerAdapter, AnalysisAdapter]
 
 # XIMEA is optional where the others are not: its Python package is not on
 # PyPI and has to be copied out of the XIMEA Software Package by hand (see
@@ -69,7 +72,7 @@ JPEG_QUALITY = 80
 FRAME_POLL_S = 1 / 30  # how often each websocket checks for a newer frame
 # bulky periodic data events: a slow viewer gets only the newest one, so a
 # stalled browser tab can never build a backlog (same rule as video frames)
-COALESCE_EVENT_TYPES = {'scope_data', 'brightness', 'levels'}
+COALESCE_EVENT_TYPES = {'scope_data', 'brightness', 'traces'}
 
 # ------------------------------------------------------------ idle watchdog
 # Seconds of inactivity before the browser gets a shutdown warning; the
@@ -92,6 +95,7 @@ async def lifespan(app: FastAPI):
     # physically unplugged/replugged, even for other programs (e.g. pylon
     # Viewer). Closing here on a clean shutdown avoids that.
     close_all_devices()
+    crash_log.stop()
 
 
 app = FastAPI(title='OS Lab dashboard', lifespan=lifespan)
@@ -108,13 +112,18 @@ devices_lock = threading.Lock()
 # this exists for. Positions are kept per device and never dropped, so a box
 # closed and reopened later returns to where it was.
 LAYOUT_PATH = Path(__file__).parent / 'layout.json'
+MAX_BOX_NAME = 80
 layout_lock = threading.Lock()
-layout = {'devices': [], 'boxes': {}}
+layout = {'devices': [], 'boxes': {}, 'names': {}}
 try:
     _saved_layout = json.loads(LAYOUT_PATH.read_text())
     layout['devices'] = [d for d in _saved_layout.get('devices', [])
                          if isinstance(d, dict) and 'type' in d and 'address' in d]
     layout['boxes'] = _saved_layout.get('boxes', {})
+    # free-text names typed next to the box titles ("near camera"); kept per
+    # device like the positions, so a reopened box gets its name back
+    layout['names'] = {str(k): str(v) for k, v in
+                       _saved_layout.get('names', {}).items()}
 except Exception:
     pass
 
@@ -226,6 +235,20 @@ def record_settings_later(device_id, adapter):
     record_settings(device_id, adapter)
 
 
+def close_logged(device_id, adapter, why, swallow=False):
+    """adapter.close(), bracketed in the crash log: a blue screen between
+    'closing' and 'closed' points at that device's driver."""
+    crash_log.event(f'closing {device_id} ({why})')
+    try:
+        adapter.close()
+    except Exception as error:
+        crash_log.event(f'close of {device_id} failed: {error!r}')
+        if not swallow:
+            raise
+        return
+    crash_log.event(f'closed {device_id}')
+
+
 def device_or_404(device_id):
     with devices_lock:
         adapter = devices.get(device_id)
@@ -252,10 +275,7 @@ def close_all_devices():
         loans.clear()
     for device_id, adapter in open_devices:
         record_settings(device_id, adapter)
-        try:
-            adapter.close()
-        except Exception:
-            pass
+        close_logged(device_id, adapter, 'close all', swallow=True)
     return [device_id for device_id, _ in open_devices] + loaned
 
 
@@ -449,7 +469,8 @@ class BoxesRequest(BaseModel):
 @app.get('/api/layout')
 def get_layout():
     with layout_lock:
-        return {'devices': list(layout['devices']), 'boxes': dict(layout['boxes'])}
+        return {'devices': list(layout['devices']), 'boxes': dict(layout['boxes']),
+                'names': dict(layout['names'])}
 
 
 @app.put('/api/layout/boxes')
@@ -469,6 +490,24 @@ def put_layout_boxes(request: BoxesRequest):
     return {'ok': True}
 
 
+class NameRequest(BaseModel):
+    device_id: str
+    name: str
+
+
+@app.put('/api/layout/names')
+def put_layout_name(request: NameRequest):
+    """Set the free-text name shown next to a box's title; empty removes it."""
+    name = request.name.strip()[:MAX_BOX_NAME]
+    with layout_lock:
+        if name:
+            layout['names'][request.device_id] = name
+        else:
+            layout['names'].pop(request.device_id, None)
+        _write_layout()
+    return {'ok': True, 'name': name}
+
+
 @app.get('/api/device-types')
 def get_device_types():
     return [{'type': cls.type_name, 'display_name': cls.display_name}
@@ -477,13 +516,18 @@ def get_device_types():
 
 @app.get('/api/device-types/{type_name}/available')
 def get_available(type_name: str):
+    """What can still be added: a device already open (it has its box) or on
+    loan to a script is left out, since one address is one device."""
     cls = DEVICE_TYPES.get(type_name)
     if cls is None:
         raise HTTPException(status_code=404, detail=f'unknown device type {type_name!r}')
     try:
-        return cls.list_available()
+        found = cls.list_available()
     except Exception as error:
         raise HTTPException(status_code=500, detail=str(error))
+    with devices_lock:
+        taken = set(devices) | set(loans)
+    return [d for d in found if f'{type_name}:{d["address"]}' not in taken]
 
 
 class OpenRequest(BaseModel):
@@ -494,14 +538,18 @@ class OpenRequest(BaseModel):
 def open_adapter(type_name, address):
     """Connect a new adapter and restore its saved settings; the caller holds
     devices_lock and registers it. HTTP 409 when the hardware refuses."""
+    device_id = f'{type_name}:{address}'
+    crash_log.event(f'opening {device_id}')
     adapter = DEVICE_TYPES[type_name](address)
     try:
         adapter.open()
     except Exception as error:
+        crash_log.event(f'open of {device_id} failed: {error!r}')
         adapter.close()
         raise HTTPException(
             status_code=409, detail=f'could not connect to {address}: {error}')
-    snapshot = saved_settings.get((f'{type_name}:{address}',))
+    crash_log.event(f'opened {device_id}')
+    snapshot = saved_settings.get((device_id,))
     if snapshot is not None:
         try:
             adapter.restore_settings(snapshot)
@@ -533,8 +581,12 @@ def open_device(request: OpenRequest):
 
 @app.get('/api/devices')
 def list_open_devices():
+    with layout_lock:
+        names = dict(layout['names'])
+    # 'name' is the free-text box name, so scripts can find a device by it
     with devices_lock:
-        return [{'device_id': device_id, **adapter.describe()}
+        return [{'device_id': device_id, **adapter.describe(),
+                 'name': names.get(device_id, '')}
                 for device_id, adapter in devices.items()]
 
 
@@ -551,7 +603,7 @@ def close_device(device_id: str):
             return {'ok': True}
         raise HTTPException(status_code=404, detail=f'no open device {device_id!r}')
     record_settings(device_id, adapter)
-    adapter.close()
+    close_logged(device_id, adapter, 'box closed')
     return {'ok': True}
 
 
@@ -573,6 +625,12 @@ loans = {}
 SyncedPipelineAdapter.registry = staticmethod(lambda: (devices, loans))
 # the live measurement reads the open scope and camera boxes' streams
 LiveMeasureAdapter.registry = staticmethod(lambda: (devices, loans))
+# the aligner box measures from the camera boxes and moves the motion boxes' axes
+AlignerAdapter.registry = staticmethod(lambda: (devices, loans))
+AlignerAdapter.activity = staticmethod(lambda: note_activity())
+# the analysis box plots numbers of the other boxes, labelled with their free-text names
+AnalysisAdapter.registry = staticmethod(lambda: (devices, loans))
+AnalysisAdapter.names = staticmethod(lambda: dict(layout['names']))
 
 
 class LendRequest(BaseModel):
@@ -606,7 +664,8 @@ def lend_device(device_id: str, request: LendRequest):
             'since': datetime.now().isoformat(timespec='seconds'),
             'describe': describe}
     record_settings(device_id, adapter)
-    adapter.close()  # returns once the hardware is released
+    # returns once the hardware is released
+    close_logged(device_id, adapter, f'lent to {loan["borrower"]}')
     return {'ok': True, 'device_id': device_id, 'borrower': loan['borrower']}
 
 
@@ -634,11 +693,13 @@ class CommandRequest(BaseModel):
 def device_command(device_id: str, request: CommandRequest):
     note_activity()
     adapter = device_or_404(device_id)
+    crash_log.event(f'command {device_id} {request.name} {str(request.args)[:200]}')
     try:
         result = adapter.command(request.name, request.args)
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error))
     except Exception as error:
+        crash_log.event(f'command {device_id} {request.name} failed: {error!r}')
         raise HTTPException(status_code=500, detail=str(error))
     # persist the settings this command may have changed; the delayed pass
     # catches values that devices apply asynchronously on their own thread
@@ -802,6 +863,13 @@ if __name__ == '__main__':
              f'0 disables it. Default: %(default)g')
     args = parser.parse_args()
     IDLE_TIMEOUT_S = args.timeout
+
+    # blue-screen forensics (crash_log.py): here, not at import, so the smoke
+    # test and scripts that import the app leave the logs alone
+    def _device_ids():
+        with devices_lock:
+            return list(devices), list(loans)
+    crash_log.start(_device_ids)
     print(f'idle watchdog: {IDLE_TIMEOUT_S:g} s' if IDLE_TIMEOUT_S > 0
           else 'idle watchdog: disabled')
 

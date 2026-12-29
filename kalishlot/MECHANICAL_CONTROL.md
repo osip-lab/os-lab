@@ -59,6 +59,17 @@ target = MarkerTarget.from_markers('device_state.json', 'arm 45 cm', tolerance_p
 AlignmentLoop(axes, measure, target).run()
 ```
 
+**Put the spots on markers by their centre of mass** (`alignment/com_measure.py`; no scope, no
+fit, any number of cameras). The cameras stay in the running kalishlot; the axes are opened by the script:
+```python
+measure = ComMeasure({'basler': 'basler_camera:24916690', 'ximea': 'ximea_camera:QXNAA2506000'})
+target = measure.marker_target({'basler': 'Mirror center', 'ximea': 'Aperture'}, tolerance_px=3)
+AlignmentLoop(axes, measure, target).run()
+```
+Ready to run from the command line: `python alignment/run_com_marker_alignment.py --target
+"basler_camera:24916690=Mirror center" --target "ximea_camera:QXNAA2506000=Aperture"` (picomotor_ch1-4 by
+default; `--dry-run` only measures).
+
 **Scan one axis** (and stay at the best point). Also the tool to measure hysteresis and repeatability:
 ```python
 rows = scan_axis(axes['large_mirror_phi'], np.linspace(30, 45, 16), measure, Objective('intensity'))
@@ -146,7 +157,10 @@ Safety by construction, as proposed. Specifics:
   as a peak-voltage limit `|offset| + amplitude/2` in the device layer.)
 - **Rules per axis**, from a versioned config file (Python, like `pico_scope/run_config.py`), not
   editable from the UI:
-  - absolute soft range: reject outside it;
+  - soft range: reject outside it. Absolute axes (sensor, limit switch, home, a voltage) have a
+    global range. Relative axes (an open-loop counter from an arbitrary zero, `AxisInfo.absolute =
+    False`) get `[min, max]` as travel from the run origin, reset at each alignment run, each jog-box
+    move and each declared position (2026-11-26);
   - max single step: larger legal moves are auto-ramped;
   - max slew rate (V/s, um/s, deg/s);
   - settle time after a move, before any measurement (see "Measure only between moves" below);
@@ -348,6 +362,16 @@ goal rather than an optimum, next to maximizing intensity, minimizing splitting,
   - With steering: 13.6 -> 2.2 px (true distance) in 13 evaluations, confirmed over 3 captures, coupling 0.978.
   - Hysteresis and landing error make each move approximate; the Broyden update and the confirmation
     absorb that.
+- **Centre of mass instead of the fit (2026-11-23).** In most cases the spot's position is all that
+  matters, and the camera's thresholded centre of mass (kalishlot's CoM) is enough: no scope scan, no
+  0th-order pick, no model, milliseconds per frame. `alignment/com_measure.py: ComMeasure` is a
+  `measure()` that asks the running kalishlot for fresh CoM results (camera command `com_samples`) of
+  frames taken after each move (+0.3 s for vibrations), median of 10 per camera; metrics
+  `<camera>_com_x/_y` in sensor px. `ComMeasure.marker_target` is a VectorTarget over several cameras at
+  once (two cameras + four motors = a square steering problem); its distance is combined over the
+  cameras. Only "no spot" is invalid: spots touching the frame edge (centre pulled inwards) and
+  saturated ones count. Refusing edge spots stopped a run before it started (lab, 2026-11-23: a large
+  spot entering the XIMEA frame from the top).
 
 ### 3.e Nested optimization: ridges and kept targets (2026-10-24, laptop)
 Two situations where one joint optimization over all axes fails:
@@ -642,6 +666,7 @@ python -m alignment.metrics            # whole-capture metrics
 python alignment/validate_marks.py     # real sessions vs hand marks (edit ROOTS at the top)
 python -m motion.test_safety           # 14 safety-rule tests
 python -m motion.test_mdt693b          # MDT693B driver against a fake instrument
+python -m motion.test_newport_8742     # 8742 Picomotor driver against a fake controller
 python alignment/test_live_capture.py  # camera recorder + live capture sync (fakes, no hardware)
 python ../rigol_fg/test_safety_limits.py  # Rigol envelope against a fake instrument
 python -m simulation.cavity_physics    # physics (cavity_design + analytic stand-in)
@@ -765,6 +790,40 @@ python alignment/visualize_alignment_sim.py  # GIF: loop aligning a cavity with 
   - Piezos do not shake the setup: settle delays set to 0.
   - Each fast measurement takes ~6 s (3 s recording + ~3 s overhead, not yet broken down).
 
+### Lab, 2026-11-23: second driver, New Focus 8742 Picomotor controller
+- **Hardware:** one Standard Picomotor (QM? = 3) on channel 1 of an 8742, s/n 103147, firmware 3.04,
+  USB ("Picomotor Controller", VID 104D / PID 4000, WinUSB). What it moves is not decided yet: the axis
+  is `picomotor_ch1` until then.
+- **Driver** `motion/newport_8742.py`, through Newport's `usbdll.dll` (ctypes, 64-bit, installed with the
+  Picomotor Application; no new Python packages). **The Picomotor Application must be closed**: it holds
+  the USB device, and the driver then finds no controller.
+  - Open loop, no limit switches, no feedback. Position = the controller's step counter (TP?), which
+    restarts at 0 at power-up wherever the motor is. The soft range (+-10000 steps, placeholder) is
+    therefore travel per run, not a position (relative axis, since 2026-11-26: before, an aligner run
+    stopped at counter 9990 although the knobs had been turned by hand in between).
+  - Before every move it re-reads the counter and refuses if it changed since its last move (jogged from
+    the Picomotor Application or the hand pad).
+  - Moves are absolute (PA), wait for MD? with a timeout (abort with AB on timeout), then check TB? and
+    that the counter landed on the target. E-stop = AB (all channels of that controller).
+  - On open it refuses a channel without a motor, and caps the velocity at 1750 steps/s for a Tiny motor.
+- **Tried:** +200 steps and back through `SafeAxis`, landed on 300 and 100, ~0.2 s per move; 20000
+  refused by the range.
+- Manual: the 8742 manual never mentions end-of-travel damage. A Picomotor at a hard stop stalls (the
+  jaws slip), but do not leave it driving into one.
+- **Four motors (2026-11-23, later):** Standard Picomotors on all four channels, axes
+  `picomotor_ch1`-`ch4`. QM? read 0 ('none') on channels 2-4 although the Picomotor Application moved
+  all four: QM? is the stored result of the controller's motor detection (power-up or MC), not a live
+  sensor, and the detection missed them. The config now declares `'motor_type': 'Standard'`; open() sets
+  an undetected channel to it (nQM3, never moves) and refuses a channel that reports the other type.
+- Next: decide what they move, measure travel and steps per um on the camera, then set real limits.
+- **End of travel (2026-11-26):** no switch tells it, and the counter keeps counting while the motor
+  stalls. The tracking loop watches each axis's column of the partial-derivatives matrix. When one that
+  clearly responded fades, it steps that axis alone forward then back, 4 probe sizes each. If it moves
+  the spots only going back, that is an edge, and the aligner box shows a banner: continue (checked /
+  turned back by hand), continue without the axis, or stop. The run holds until answered. Columns
+  that never responded are not watched, so an axis that moves nothing is no false alarm
+  (`alignment/loop.py`, "Stuck axes"; simulated stops: `SimulatedAxis(stops=...)`).
+
 ### Lab, 2026-10-19: live capture from the running streams
 - **What was added:**
   - XIMEA `get_frame()` leaves the frame's timing in `last_frame_meta` (block id, camera timestamp,
@@ -809,6 +868,103 @@ python alignment/visualize_alignment_sim.py  # GIF: loop aligning a cavity with 
   - `first_order_s` came out -0.36 on up-sweeps and +0.31 on down-sweeps. Data for the "which side
     family" open question.
 
+### Lab, 2026-11-24: open-loop Picomotors do not come back (tracking)
+- **Finding.** An aligner run (4 Picomotors, 2 cameras, tolerances 1/1/3/3 px, start ~20 px off) never
+  converged and ended on budget (80 evaluations). The log shows why: the same counter values measured
+  again after one motor's round trip put the spots 8-14 px elsewhere (camera noise 0.1 px). Forward and
+  backward Picomotor steps differ (8742 manual), and not by a fixed ratio. The loop's search returns to
+  its incumbent after every rejected trial and compares against the incumbent's remembered score, so it
+  chased a point it could no longer reach. The first run (100 px off) worked because two steering moves
+  were enough before the round-trip errors mattered.
+- **Fix: tracking** (`alignment/loop.py`, `track='auto'`). For a target that reports a position, when
+  every active axis has no position readback (`AxisInfo.has_readback` False: the Picomotors), the loop
+  never goes back. It probes each axis from where the previous probe left off, then moves at the goal by
+  least squares from the measured position, learning the Jacobian from every real move (Broyden), with a
+  trust region that halves after a move that did not get closer. It ends reached (confirmed in place),
+  stuck (6 moves without getting closer), at the range edge, or on budget (`summary['end_reason']`),
+  and the axes stay where they are. Axes with readback (piezo drivers, simulators) keep the old search.
+- **Simulator.** `SimulatedAxis(backward_scale, step_jitter)`: backward moves cover a fraction of a
+  forward one, and every move's length varies by a relative std. A fixed asymmetry alone did not
+  reproduce the failure; with 20-30% jitter the old search ends on budget in about half the cases, as in
+  the lab, while tracking reaches the target in all of them in 12-15 evaluations
+  (`alignment/test_track.py`).
+- **Reusing the matrix.** A tracking run ends with its refined Jacobian (`summary['jacobian']`, in the
+  metrics' own units, e.g. px per step, so a change of tolerances does not spoil it). Passed back as
+  `AlignmentLoop(jacobian=...)` it replaces the probes: the run moves at the goal from its first
+  measurement and keeps refining the matrix after every move. The aligner box keeps the last one with
+  its settings (it survives a restart) and uses it when "use previous partial derivatives matrix" is
+  ticked; a matrix for other signals or controls is ignored and the run probes.
+- **Steps per run.** Each result reports the steps every control travelled (`steps_used`, from
+  SafeAxis.travel_used), in the box's log and in the command-line script.
+- Next, if needed: learn separate forward and backward gains per axis (about twice the accuracy per move).
+
+### Aligner box in kalishlot (2026-11-23)
+The GUI for the loop: `adapters/aligner.py` + `static/boxes/aligner.js`, a virtual box that runs
+`AlignmentLoop` in the server process.
+- **An alignment level is one table plus controls.** Row = signal | goal (go to / maximize / minimize /
+  ≥ guard / ≤ guard) | value (number, a camera marker's x or y, or "hold current", resolved once at
+  Start) | tolerance (go-to rows). Controls = axes of open motion-axes boxes, each with an optional
+  first probe step. A row's "on" checkbox keeps it in the table (greyed) but leaves it out of
+  validation, measurement and the objective (`recipe.active`). `alignment/recipe.py` validates a level and turns it into the loop's objective:
+  go-to rows only -> a VectorTarget (steered), or exactly one max/min row -> an Objective; guards are
+  constraints with either. Several levels = the nested loop (Level per box level), not offered yet.
+- **Per-signal tolerance.** `VectorTarget(tolerances=...)`: reached = every signal within its own
+  tolerance (mean over the confirm captures); position and goal are in units of tolerance, so the
+  Jacobian steering weighs each signal by how tightly it must land and units can mix. Without
+  `tolerances` the old single combined tolerance applies (the script, MarkerTarget, the simulations).
+- **Signals** come from providers in `alignment/signals.py`; so far `ComSignals` (every open camera's
+  com_x, com_y, com_counts, read in-process with `com_samples`, the same reduction as the script's
+  `ComMeasure`) and `PeakSignals` (2026-12-17: every open camera's `p99_peak`, the 99th percentile
+  pixel value of the brightest frame in a window of `frames_s`, for maximizing coupling by the
+  blinking transmitted beam; per frame then the highest, because pooled over frames the blinks are
+  diluted by the dark frames; the beam must cover >1% of the frame, so crop to it) and
+  `ScopePeakSignals` (2026-12-23: the transmission photodiode on the PicoScope, `fund_<ch>_by_<ref>`
+  per pair of enabled channels, e.g. `fund_D_by_B`: the median height of the fundamental mode's peaks
+  in the window - the highest peaks, assuming near-good coupling; not the trace's mean, which also
+  rises with coupling into higher-order modes. Each peak is divided by a profile of peak height
+  against where in the scan it falls (the monitor's voltage on `<ref>` and its direction), because
+  mode hops make some parts of the scan consistently lower (lab data: 0.36 V vs 0.48 V). Peaks where
+  the laser frequency stalls - it lags the temperature drive and reverses ~0.65-1.1 s after the
+  monitor's turn - are left out; the stalls are found as wide gaps between fundamental peaks. The
+  profile and the stalls are learned at the start of each run or dry run from 3 scan periods (~10 s)
+  of recording at the coupling the run starts from. On the lab recordings: 1 s window 7% -> 2%
+  scatter, 3 s 1.8% -> ~1%. `fund_<ch>` is the same without normalization. Needs >= 3 samples per
+  peak width (10 kS/s gives ~8.5) and an unclipped photodiode channel; else invalid with the reason.
+  The Analysis box plots the same number (`fund.D.by.B` / `fund.D`, one point per 1 s block),
+  calibrated off the last 3 periods already in the scope's rings, to watch it drift before a run.
+  Details: `alignment/scope_peaks.py`). A new kind of signal = a provider class listed in `PROVIDERS`.
+- **Axes stay owned by their motion box.** A run claims the boxes of its controls
+  (`MotionAxesAdapter.claim`): the jog box refuses other moves and shows "in use by aligner"; E-STOP
+  always works and ends the run at the next measurement. A run does not start with E-stopped controls
+  (the loop would otherwise take every refused move for the edge of the range and carry on quietly).
+- Dry run (measure once, per-row miss, nothing moves), Start / Pause (before the next measurement) /
+  Resume / Stop (then return to best, to start, or stay). "↶ before last run" (2026-12-17) moves the last
+  run's controls back to where they were before it started (kept with the box's settings); open-loop
+  Picomotors come back to the same count, which is close to, not exactly, the same place. Fields: delay, CoM
+  samples, window (s; the peak signals', `frames_s`, up to 10 s), max evaluations. Per
+  evaluation the box shows the positions and per-row misses, a chart of the worst miss in units of
+  tolerance, and the loop's log. Every run logs to `alignment/runs/<time>/evaluations.jsonl`. The setup
+  persists with the box's settings.
+- **Manual grid scan** (2026-12-24, `alignment/grid.py`): for when the coupling is too poor to optimize.
+  The ticked controls visit "n steps" positions each, in every combination (n^controls points), spaced by
+  their steps (blank = the axis's max step), centred on where they stand (offsets from -(n // 2) steps).
+  The order is a snake: one control moves one step between points. The rows' signals are measured and
+  logged at every point, but goals play no part, and a signal that cannot be measured does not end the
+  scan: the person usually watches another box. The scope's peak window is not lengthened here when it
+  holds too few usable peaks (that made points take a scan period, 10 s, longer at poor coupling): such
+  a point is logged as invalid. The **B key** (any box, any dashboard window) or "Record
+  state" keeps the commanded positions of that moment; each recorded state has a "Go" button, survives a
+  restart, and is appended to `alignment/runs/recorded_states.jsonl`. Pause and Stop stand still at the
+  current point, and the controls stay where the scan ends ("↶ before last run" returns to the centre).
+  Points are logged to `alignment/runs/<time>-grid/evaluations.jsonl`. The range of every point is
+  checked before the first move. Picomotors return to the same count, not exactly the same place, so
+  stopping at a good spot is more accurate than coming back to it.
+- Tests: `alignment/test_recipe.py`, `test_aligner.py` (fake cameras whose spots move with the
+  simulated axes of a real motion-axes adapter: reached, pause/resume, stop returns to best, E-stop,
+  refusals, persistence), `test_peak_signal.py` (a blinking camera), `test_scope_peak_signal.py`
+  (a fake scope streaming a lagged triangle scan with mode hops and stalls: profile, stalls, coupling
+  ratio, clipping, a stall-length window lengthened, an aligner run maximizing the fundamental).
+
 ### Not done yet
 - **Nested loop**: a symmetry metric that works in the
   lab (section 3.e, known limits); a first nested run on real axes.
@@ -819,7 +975,8 @@ python alignment/visualize_alignment_sim.py  # GIF: loop aligning a cavity with 
   stage/objective structure of `AlignmentLoop` is where a GP backend would plug in.
 - **Lab measurement function** for the loop: wrap `LiveCapture` as `measure()` (wait for the axes'
   `ready_at`, capture, evaluate).
-- **Aligner box** in kalishlot: a virtual adapter running the loop in the server process, on the
-  scope and XIMEA adapters' streams and the motion adapter's axes.
+- **Aligner box, next steps** (first version 2026-11-23, see "Aligner box" below): nested levels (the
+  second "+"), and signals beyond the centre of mass (a provider over the live measurement: intensity,
+  ellipticity, splitting; spectrum signals).
 - Real drivers (Standa, PI E-872, Kinesis) and per-axis characterization in the lab (MDT693B included):
   `scan_axis` up and down for hysteresis, repeats for repeatability, delays for the vibration settle.

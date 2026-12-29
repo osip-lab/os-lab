@@ -3,6 +3,11 @@
 Safety by construction (kalishlot/MECHANICAL_CONTROL.md, section 1):
 - Out-of-range or non-finite targets are REJECTED (SafetyError, a ValueError),
   never clamped, so a caller always knows where it asked to go.
+- The range depends on the axis. An absolute axis (AxisInfo.absolute: sensor,
+  limit switch, home, a voltage) has the global range [min, max]. A relative
+  one (an open-loop counter from an arbitrary zero) gets [min, max] as travel
+  from its run origin: the position on open, reset by start_run() (each
+  alignment run, each move from the jog box) and by set_known_position().
 - Legal but large moves are RAMPED: split into steps of at most `max_step`,
   sent no faster than `max_slew` units/s.
 - A frozen axis refuses every move (this is how a DoF is banned; the
@@ -35,8 +40,8 @@ class SafetyError(ValueError):
 
 @dataclass(frozen=True)
 class AxisLimits:
-    min: float
-    max: float
+    min: float                          # absolute axis: the range; relative axis: the travel
+    max: float                          # from the run origin (min < 0 < max), see SafeAxis
     max_step: float                     # largest single step sent to the driver
     max_slew: float                     # units per second (ramp speed)
     settle_s: float = 0.0               # mechanical settle after the last step
@@ -93,6 +98,7 @@ class SafeAxis:
         self._lock = threading.RLock()
         self._estop = threading.Event()
         self._commanded = None          # last commanded position (None = unknown)
+        self._origin = None             # relative axes: the range is origin + [min, max]
         self.travel_used = 0.0
         self.ready_at = 0.0             # monotonic time after which a measurement may start
         self.is_open = False
@@ -130,6 +136,30 @@ class SafeAxis:
         return self._commanded
 
     @property
+    def relative(self):
+        """The position is a counter from an arbitrary zero: [min, max] is travel per run."""
+        return not getattr(self.info, 'absolute', True)
+
+    @property
+    def range(self):
+        """(lo, hi) a target must lie in now, in axis units."""
+        lim = self.limits
+        if not self.relative:
+            return lim.min, lim.max
+        origin = self._origin if self._origin is not None else self._commanded
+        if origin is None:
+            return lim.min, lim.max
+        return origin + lim.min, origin + lim.max
+
+    def start_run(self, who):
+        """A relative axis may now travel [min, max] from where it is. No-op when absolute."""
+        if not self.relative:
+            return
+        with self._lock:
+            self._origin = self._commanded
+            self.log.append(axis=self.name, event='start_run', origin=self._origin, who=who)
+
+    @property
     def frozen(self):
         return self.limits.frozen or self._runtime_frozen
 
@@ -150,7 +180,7 @@ class SafeAxis:
         with self._lock:
             self._raw.open()
             self.is_open = True
-            self._commanded = self._raw.read_position()
+            self._commanded = self._origin = self._raw.read_position()
             self.log.append(axis=self.name, event='open', position=self._commanded)
 
     def close(self):
@@ -162,13 +192,16 @@ class SafeAxis:
 
     def set_known_position(self, value, who):
         """Declare the current position (e.g. read off a micrometer by a person,
-        or an open-loop axis whose driver cannot report it). Does not move."""
+        or an open-loop axis whose driver cannot report it). Does not move.
+        A relative axis takes any finite value, and its run starts there."""
         value = float(value)
-        if not (math.isfinite(value) and self.limits.min <= value <= self.limits.max):
+        if not math.isfinite(value):
+            raise SafetyError(f'{self.name}: declared position {value} is not finite')
+        if not self.relative and not self.limits.min <= value <= self.limits.max:
             raise SafetyError(f'{self.name}: declared position {value} is outside '
                               f'[{self.limits.min}, {self.limits.max}] {self.units}')
         with self._lock:
-            self._commanded = value
+            self._commanded = self._origin = value
             self.log.append(axis=self.name, event='set_known_position', position=value, who=who)
 
     def home(self, who):
@@ -214,9 +247,12 @@ class SafeAxis:
             raise SafetyError(f'{self.name}: target {target!r} is not a number') from None
         if not math.isfinite(target):
             raise SafetyError(f'{self.name}: target {target} is not finite')
-        if not lim.min <= target <= lim.max:
+        lo, hi = self.range
+        if not lo <= target <= hi:
+            where = (f' (travel {lim.min:+g}…{lim.max:+g} from where this run started, '
+                     f'{lo - lim.min:g})' if self.relative else '')
             raise SafetyError(f'{self.name}: target {target:g} {self.units} is outside '
-                              f'[{lim.min:g}, {lim.max:g}]')
+                              f'[{lo:g}, {hi:g}]{where}')
         path = [self._commanded] + self._waypoints(self._commanded, target)
         travel = sum(abs(b - a) for a, b in zip(path, path[1:]))
         if lim.travel_budget is not None and self.travel_used + travel > lim.travel_budget:
@@ -235,7 +271,8 @@ class SafeAxis:
         if target == start:
             return [target]
         pre = target - lim.approach * lim.approach_overshoot
-        pre = min(max(pre, lim.min), lim.max)        # the overshoot stays inside the range
+        lo, hi = self.range
+        pre = min(max(pre, lo), hi)                  # the overshoot stays inside the range
         if (pre - target) * lim.approach >= 0:       # clamped to the target: no approach possible
             return [target]
         return [pre, target]
@@ -293,6 +330,7 @@ class SafeAxis:
     def describe(self):
         return {'name': self.name, 'units': self.units, 'kind': self.info.kind,
                 'has_readback': self.info.has_readback, 'closed_loop': self.info.closed_loop,
+                'relative': self.relative, 'range': list(self.range),
                 'position': self.position, 'commanded': self._commanded,
                 'position_known': self.position_known, 'frozen': self.frozen,
                 'frozen_in_config': self.limits.frozen,
